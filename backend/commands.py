@@ -86,6 +86,14 @@ def test_run_result(test_run, **extra):
     Complete screen when tests were dropped, failed, or never ran -- the step
     itself still succeeds so the rest of the pipeline carries on.
     """
+    if test_run is None:
+        return dict(
+            extra,
+            message="Test execution was skipped.",
+            tests=None,
+            test_execution_skipped=True,
+        )
+
     result = dict(extra, message=test_run.message(), tests=test_run.summary())
 
     if test_run.needs_attention():
@@ -615,6 +623,7 @@ class Commands:
         self,
         codebase: str,
         selected_rules: list,
+        rag_pipeline: str,
         validated_rules_path: str = None,
         individualStep = True
     ):
@@ -678,10 +687,11 @@ class Commands:
             final_state = UTAgent().run(
                 input_rules,
                 codebase_name,
-                str(codebase_path)
+                str(codebase_path),
+                rag_pipeline
             )
 
-            return test_run_result(final_state["test_run"])
+            return test_run_result(final_state.get("test_run"))
 
 
         return self._run_command(
@@ -799,6 +809,7 @@ class Commands:
         self,
         codebase: str,
         selected_rules: list,
+        rag_pipeline: str,
         validated_rules_path: str = None,
         individualStep=True
     ):
@@ -871,12 +882,13 @@ class Commands:
             result = ITAgent().run(
                 input_rules,
                 codebase_name,
-                str(codebase_path)
+                str(codebase_path),
+                rag_pipeline
             )
 
 
             return test_run_result(
-                result["test_run"],
+                result.get("test_run"),
                 rules_processed=len(input_rules),
                 workflows_generated=len(
                     result.get("integration_tests", [])
@@ -1110,7 +1122,7 @@ class Commands:
     # up part-way through a run.
     VALIDATION_TIMEOUT_SECONDS = 15
 
-    def verify_api_key(self, provider: str = "", model: str = "", api_key: str = ""):
+    def verify_api_key(self, provider: str = "", model: str = "", api_key: str = "", base_url: str = ""):
         """
         Check an API key with one tiny real call.
 
@@ -1119,8 +1131,9 @@ class Commands:
         that file and saves the key once this reports it is usable.
         """
         base = {"command": "verify_api_key", "individualStep": True}
+        is_local = (provider or "").strip().lower() == "ollama"
 
-        if not (api_key or "").strip():
+        if not is_local and not (api_key or "").strip():
             return {**base, "success": False, "error": "No API key provided."}
 
         if not (model or "").strip():
@@ -1130,9 +1143,9 @@ class Commands:
             check = verify_llm_key(
                 provider,
                 model.strip(),
-                api_key.strip(),
+                (api_key or "").strip(),
                 timeout=self.VALIDATION_TIMEOUT_SECONDS,
-            )
+            , base_url)
         except Exception as exc:
             return {**base, "success": False, "error": str(exc)}
 
@@ -1219,7 +1232,7 @@ class Commands:
     # Pipeline Command
     # -----------------------------------------------------
 
-    def full_pipeline(self, codebase: str):
+    def full_pipeline(self, codebase: str, rag_pipeline: str = "simple"):
 
         
         """
@@ -1307,10 +1320,10 @@ class Commands:
             steps.append( self._require_success(self.validate_business_rules(str(codebase_path), individualStep=False)))
 
             pipeline_progress("Generating unit tests...", 85)
-            steps.append( self._require_success(self.generate_unit_tests(str(codebase_path), [], individualStep=False)))
+            steps.append( self._require_success(self.generate_unit_tests(str(codebase_path), [], rag_pipeline, individualStep=False)))
 
             pipeline_progress("Generating integration tests...", 90)
-            steps.append(self._require_success(self.generate_integration_tests(str(codebase_path),[],individualStep=False)))
+            steps.append(self._require_success(self.generate_integration_tests(str(codebase_path),[],rag_pipeline,individualStep=False)))
 
             pipeline_progress("Generating UML report...", 95)
             steps.append( self._require_success(self.generate_all_uml(str(summary_directory), individualStep=False)))

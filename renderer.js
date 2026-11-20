@@ -130,6 +130,7 @@ let currentStepProgress = 0;
 
 
 let selectedValidatedRule = null;
+let selectedPipeline = "simple";
 
 let activeFileListView = {
     includePdfs: false,
@@ -199,7 +200,8 @@ const PROVIDER_LABELS = {
     groq: "Groq",
     deepseek: "DeepSeek",
     xai: "xAI (Grok)",
-    openrouter: "OpenRouter"
+    openrouter: "OpenRouter",
+    ollama: "Ollama (local)"
 };
 
 // Suggestions for the model box. Any model name can still be typed in.
@@ -212,7 +214,8 @@ const PROVIDER_MODELS = {
     groq: [],
     deepseek: [],
     xai: [],
-    openrouter: []
+    openrouter: [],
+    ollama: []
 };
 
 let cachedKeys = [];
@@ -225,6 +228,12 @@ function fillModelSuggestions(provider) {
     (PROVIDER_MODELS[provider] || []).forEach(m => list.appendChild(new Option(m, m)));
 }
 
+function updateProviderFields(provider) {
+    const isLocal = provider === "ollama";
+    document.getElementById("apiKeyField").classList.toggle("hidden", isLocal);
+    document.getElementById("baseUrlField").classList.toggle("hidden", !isLocal);
+}
+
 function initProviderSelect() {
     const sel = document.getElementById("providerSelect");
     if (sel.options.length) return;
@@ -233,8 +242,12 @@ function initProviderSelect() {
         sel.add(new Option(text, value));
     });
 
-    sel.addEventListener("change", () => fillModelSuggestions(sel.value));
+    sel.addEventListener("change", () => {
+        fillModelSuggestions(sel.value);
+        updateProviderFields(sel.value);
+    });
     fillModelSuggestions(sel.value);
+    updateProviderFields(sel.value);
 }
 
 async function refreshApiKeyList() {
@@ -308,28 +321,34 @@ document.getElementById('apiBtn').addEventListener('click', async () => {
 
 document.getElementById('submitApiKeyBtn').addEventListener('click', async () => {
 
-    const apiKey = document.getElementById('apiKeyInput').value.trim();
+    const provider = document.getElementById('providerSelect').value;
+    const isLocal = provider === "ollama";
+
+    const apiKey = isLocal ? "" : document.getElementById('apiKeyInput').value.trim();
+    const baseUrl = isLocal
+        ? (document.getElementById('newBaseUrlInput').value.trim() || "http://127.0.0.1:11434")
+        : "";
     const model = document.getElementById('newModelInput').value.trim();
 
-    if (!apiKey) { showApiKeyError("Please enter an API key."); return; }
+    if (!isLocal && !apiKey) { showApiKeyError("Please enter an API key."); return; }
     if (!model)  { showApiKeyError("Please enter a model name."); return; }
 
     pendingKey = {
-        provider: document.getElementById('providerSelect').value,
+        provider,
         label: document.getElementById('apiKeyLabel').value.trim() || "default",
         model,
-        apiKey
+        apiKey,
+        baseUrl
     };
 
     hideApiKeyError();
     setApiKeyPending(true);
 
-    // Resolves when the command is *sent*; the verdict arrives in
-    // onBackendResponse (the verify_api_key block you already pasted).
     await runBackendCommand("verify_api_key", {
-        provider: pendingKey.provider,
-        model: pendingKey.model,
-        api_key: pendingKey.apiKey
+        provider,
+        model,
+        api_key: apiKey,
+        base_url: baseUrl
     });
 });
 
@@ -449,6 +468,7 @@ function resetTokenMeter() {
         .textContent = "";
 
     showLoadingWarning(null);
+    clearCoverage();
 
 }
 
@@ -486,6 +506,125 @@ function showReportButton(reportPath) {
 
 }
 
+// ============================================
+// Test coverage (Complete screen)
+// ============================================
+
+function clearCoverage() {
+    const panel = document.getElementById("loadingCoverage");
+    if (panel) {
+        panel.innerHTML = "";
+        panel.classList.add("hidden");
+    }
+}
+
+// Coverage sits at result.tests.coverage for a single test step, or at
+// result.steps[i].result.tests.coverage inside the full pipeline.
+function collectCoverage(response) {
+    const found = [];
+
+    const add = (command, result) => {
+        const coverage = result?.tests?.coverage;
+        if (coverage && coverage.lines_valid) {
+            found.push({
+                label: command === "generate_integration_tests"
+                    ? "Integration tests"
+                    : "Unit tests",
+                coverage
+            });
+        }
+    };
+
+    add(response.command, response.result);
+
+    (response.result?.steps || []).forEach(step => add(step.command, step.result));
+
+    return found;
+}
+
+function showCoverage(response) {
+    const warning = document.getElementById("loadingWarning");
+    if (!warning) return;
+
+    let panel = document.getElementById("loadingCoverage");
+
+    if (!panel) {
+        panel = document.createElement("div");
+        panel.id = "loadingCoverage";
+        panel.className = "hidden";
+        warning.insertAdjacentElement("afterend", panel);
+    }
+
+    panel.innerHTML = "";
+
+    const sections = collectCoverage(response);
+
+    if (!sections.length) {
+        panel.classList.add("hidden");
+        return;
+    }
+
+    sections.forEach(({ label, coverage }) => {
+        const block = document.createElement("div");
+        block.className = "coverage-block";
+
+        const title = document.createElement("div");
+        title.className = "coverage-title";
+        title.textContent =
+            `${label}: ${coverage.line_percent}% line coverage` +
+            (coverage.branch_percent ? `, ${coverage.branch_percent}% branch` : "");
+        block.appendChild(title);
+
+        const bar = document.createElement("div");
+        bar.className = "coverage-bar";
+        const fill = document.createElement("div");
+        fill.className = "coverage-bar-fill";
+        fill.style.width = `${Math.min(100, coverage.line_percent)}%`;
+        bar.appendChild(fill);
+        block.appendChild(bar);
+
+        const detail = document.createElement("div");
+        detail.className = "coverage-detail";
+        detail.textContent =
+            `${coverage.lines_covered.toLocaleString()} of ` +
+            `${coverage.lines_valid.toLocaleString()} lines covered`;
+        block.appendChild(detail);
+
+        const files = coverage.files || [];
+        if (files.length) {
+            const table = usageTable(
+                ["File", "Lines", "Coverage"],
+                files.slice(0, 8).map(file => {
+                    const name = document.createElement("span");
+                    name.textContent = file.file.split(/[\\/]/).pop();
+                    name.title = file.file;
+                    return [
+                        name,
+                        `${file.lines_covered}/${file.lines_valid}`,
+                        `${file.line_percent}%`
+                    ];
+                })
+            );
+            const scroller = document.createElement("div");
+            scroller.className = "coverage-files";
+            scroller.appendChild(table);
+            block.appendChild(scroller);
+
+            if (files.length > 8) {
+                const more = document.createElement("div");
+                more.className = "coverage-detail";
+                more.textContent =
+                    `Least covered 8 of ${files.length} files. ` +
+                    "The full list is in test_report.json.";
+                block.appendChild(more);
+            }
+        }
+
+        panel.appendChild(block);
+    });
+
+    panel.classList.remove("hidden");
+}
 
 function updateTokenMeter(response) {
 
@@ -3807,10 +3946,19 @@ document.getElementById('chooseBusinessRuleBackBtn')
 
 document.getElementById('runUnitTestGenerationOnlyBtn')
     .addEventListener('click', () => {
-        
-        
 
-        showPage('unitTestPage');
+        showPage('unitTestPage')
+    });
+
+document.getElementById('choosePipelinePageEnterBtn')
+    .addEventListener('click', () => {
+        selectedPipeline = document.querySelector('input[name="pipeline"]:checked').value;
+        showPage('analysisPage')
+    });
+
+document.getElementById('choosePipelinePageBackBtn')
+    .addEventListener('click', () => {
+        showPage('codebasePipelinePage')
     });
 
 document.getElementById('allValidatedRulesBtn')
@@ -3821,12 +3969,13 @@ document.getElementById('allValidatedRulesBtn')
             "Unit Test Generation",
             "Preparing..."
         );
-
+        showPage
         runBackendCommand(
             "generate_unit_tests",
             {
                 codebase:selectedCodebasePath,
-                selected_rules: []
+                selected_rules: [],
+                rag_pipeline: selectedPipeline
             }
         );
     })
@@ -3857,12 +4006,12 @@ document.getElementById('chooseUnitTestPageSelectBtn')
             "Unit Test Generation",
             "Preparing..."
         );
-
         runBackendCommand(
             "generate_unit_tests",
             {
                 codebase:selectedCodebasePath,
-                selected_rules: selectedRules
+                selected_rules: selectedRules,
+                rag_pipeline: selectedPipeline
             }
         );
     });
@@ -3943,7 +4092,8 @@ document.getElementById('runIntegrationTestGenerationOnlyBtn')
             "generate_integration_tests",
             {
                 codebase:selectedCodebasePath,
-                selected_rules: []
+                selected_rules: [],
+                rag_pipeline: selectedPipeline
             }
         );
     });
@@ -4843,6 +4993,36 @@ updateSelectedCodebaseSummary(selectedCodebasePath);
 
 
 
+    
+
+
+    showPage('choosePipelinePage');
+
+
+    selectedCodebasePath =
+        document.getElementById(
+            'codebasePath'
+        ).value;
+
+
+});
+
+document.getElementById("browseCodebaseBtn")
+.addEventListener("click", async () => {
+
+    const path =
+        await window.electronAPI.selectCodebase();
+
+    if (!path)
+        return;
+
+    document.getElementById("codebasePath").value = path;
+
+    selectedCodebasePath = path;
+});
+
+
+
 
 
 
@@ -5433,6 +5613,7 @@ async function handleBackendResponse(response) {
 
             showLoadingWarning(response.result?.warning);
             showReportButton(response.result?.run_report);
+            showCoverage(response);
 
             activeCommand = null;
         }

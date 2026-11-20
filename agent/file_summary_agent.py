@@ -13,7 +13,7 @@ from agent.file_summary_grounding import (
     filter_business_rules_against_source,
     validate_file_summary_against_source,
 )
-from agent.llm import make_llm
+from agent.llm import make_llm, structured
 from langchain_core.messages import AIMessage
 import os
 import sys
@@ -61,10 +61,12 @@ class FileSummaryAgent:
 
         if llm is not None:
             self.llm = llm
+            self.structured_llm = structured(self.llm, FileSummaryOutput)
+            self.graph = self.build_graph()
         else:
             self.llm = make_llm()
-        self.structured_llm = self.llm.with_structured_output(FileSummaryOutput)
-        self.graph = self.build_graph()
+            self.structured_llm = structured(self.llm, FileSummaryOutput)
+            self.graph = self.build_graph()
 
 
     def build_graph(self):
