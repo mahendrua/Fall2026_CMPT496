@@ -4991,41 +4991,6 @@ function updateSelectedCodebaseSummary(codebasePath) {
 
 updateSelectedCodebaseSummary(selectedCodebasePath);
 
-
-
-    
-
-
-    showPage('choosePipelinePage');
-
-
-    selectedCodebasePath =
-        document.getElementById(
-            'codebasePath'
-        ).value;
-
-
-});
-
-document.getElementById("browseCodebaseBtn")
-.addEventListener("click", async () => {
-
-    const path =
-        await window.electronAPI.selectCodebase();
-
-    if (!path)
-        return;
-
-    document.getElementById("codebasePath").value = path;
-
-    selectedCodebasePath = path;
-});
-
-
-
-
-
-
 // ============================================
 // Backend Response Handler
 // ============================================

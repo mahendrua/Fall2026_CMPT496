@@ -450,7 +450,7 @@ def _is_timeout_error(exc):
     return "timed out" in text or "timeout" in text or "deadline" in text
 
 
-def verify_llm_key(provider, model, api_key, timeout=None, base_url=""):
+def verify_llm_key(provider, model, api_key, base_url="", timeout=None):
     """
     Check a key by making one tiny real call with the exact provider and model
     the pipeline will use, so a key with no access to that model is caught now

@@ -168,7 +168,6 @@ class UTAgent:
         return builder.compile()
 
     def run(self, validated_rules: dict[str, list[ValidatedRule]], codebase_name: str, codebase_path: str, rag_pipeline: str):
-    def run(self, validated_rules: list[ValidatedRule], codebase_name: str, codebase_path: str):
         """
         @brief Executes the UTAgent workflow.
         @param input_rules Dictionary of validated business rules from BR_agent output. Keys are file or directory paths,
@@ -924,10 +923,10 @@ async def _generate_single_test(
     rule: ValidatedRule,
     code_context: list[str],
     summary_context: list[str],
+    web_context: list[str],
     target_language: str,
     test_mode: str = "function",
     codebase_path: str | None = None,
-    web_context: list[str],
 ) -> tuple:
     try:
         code_text, summary_text = generation_context_texts(

@@ -1144,8 +1144,9 @@ class Commands:
                 provider,
                 model.strip(),
                 (api_key or "").strip(),
+                base_url,
                 timeout=self.VALIDATION_TIMEOUT_SECONDS,
-            , base_url)
+                )
         except Exception as exc:
             return {**base, "success": False, "error": str(exc)}
 
