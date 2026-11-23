@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from utils.output_redaction import save_json
 from typing import Any
 
 from backend.progress_logging import progress
+from agent.crawl_config import GENERATED_MARKER, mark_generated
 
 import asyncio
 
@@ -86,6 +88,8 @@ class TestRun:
     removed_stale: list[str] = field(default_factory=list)
     project_error: str = ""
     report_path: str = ""
+    # Generated files or folders that could not be removed from the project.
+    cleanup_warnings: list[str] = field(default_factory=list)
 
     @property
     def repaired(self):
@@ -113,6 +117,7 @@ class TestRun:
             "failed_tests": self.failed_tests,
             "removed_stale_files": self.removed_stale,
             "project_error": self.project_error,
+            "cleanup_warnings": self.cleanup_warnings,
             "html_report": "",
             "json_report": self.report_path,
             "harness": "vitest",
@@ -335,9 +340,16 @@ def _checkpoint_vitest_paths():
 
 
 def _safe_test_filename(name: str) -> str:
-    """Convert a generated test name into a safe JavaScript filename."""
+    """
+    Convert a generated test name into a safe JavaScript filename.
+
+    Names that need characters replaced also get a short hash of the original
+    name, so two different names (UT_1.a, UT_1_a) can never share a file.
+    """
 
     safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    if safe_name != name:
+        safe_name += "-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
     return f"{safe_name}.test.js"
 
 
@@ -354,6 +366,130 @@ def _write_test_file(directory: Path, case: TestCase) -> Path:
     test_path.write_text(contents, encoding="utf-8")
 
     return test_path
+
+
+# Generated tests live in a folder directly inside the project, because they
+# import its sources as "../<path>". The folder is made for this run only
+# (never an existing one), tagged so the crawlers skip it, and on the way out
+# only the files Checkpoint wrote there are removed.
+GENERATED_DIR_PREFIX = "checkpoint-generated-tests-"
+CLEANUP_ATTEMPTS = 5
+CLEANUP_RETRY_SECONDS = 0.2
+
+
+def _remove_file(path: Path) -> str | None:
+    """
+    Removes one file Checkpoint created; None, or a warning when it cannot.
+    Retries briefly: on Windows a file stays locked while a process that had
+    it open (a Vitest worker after a timeout) is still exiting.
+    """
+    for attempt in range(CLEANUP_ATTEMPTS):
+        try:
+            path.unlink(missing_ok=True)
+            return None
+        except OSError as error:
+            last = error
+            if attempt + 1 < CLEANUP_ATTEMPTS:
+                time.sleep(CLEANUP_RETRY_SECONDS)
+    return f"Could not remove generated test file {path.name}: {type(last).__name__}."
+
+
+class GeneratedTestDirectory:
+    """
+    The folder one run's generated tests are written to, inside the project.
+
+    Use as a context manager: the folder is created on entry and cleaned up
+    on exit, whether the run succeeded, failed, timed out or was cancelled.
+    Cleanup problems become warnings, never exceptions, so they cannot hide
+    the run's results; unrelated files are never removed.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.path: Path | None = None
+        self.created: set[Path] = set()
+        self.warnings: list[str] = []
+
+    def __enter__(self):
+        self.path = Path(tempfile.mkdtemp(prefix=GENERATED_DIR_PREFIX, dir=self.root))
+        mark_generated(self.path)
+        self.created.add(self.path / GENERATED_MARKER)
+        return self
+
+    def write(self, case: TestCase) -> Path:
+        path = _write_test_file(self.path, case)
+        self.created.add(path)
+        return path
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.warnings.extend(self.cleanup())
+        return False
+
+    def cleanup(self) -> list[str]:
+        warnings = []
+        marker = self.path / GENERATED_MARKER
+        for path in sorted(self.created - {marker}):
+            warning = _remove_file(path)
+            if warning:
+                warnings.append(warning)
+
+        # The marker goes last, and only once everything else of ours is
+        # gone: a folder that has to stay must keep it, or the crawlers would
+        # analyse the leftover tests as project code.
+        remaining = [p for p in self.created - {marker} if p.exists()]
+        if not remaining:
+            warning = _remove_file(marker)
+            if warning:
+                warnings.append(warning)
+        self.created.clear()
+
+        try:
+            self.path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            leftover = sorted(entry.name for entry in self.path.iterdir()) if self.path.is_dir() else []
+            if self.path.is_dir() and not marker.exists():
+                mark_generated(self.path)  # keep it out of later analysis
+            warnings.append(
+                f"Left the generated test folder {self.path.name} in the project because it still "
+                f"holds {len(leftover)} item(s) Checkpoint could not remove or did not create. "
+                "It is marked as generated, so Checkpoint will not analyse it."
+            )
+        return warnings
+
+
+def remove_stale_generated_directories(root: Path) -> tuple[list[str], list[str]]:
+    """
+    Removes generated test folders an earlier run left in the project (for
+    example when the app was closed mid-run). Only folders that carry
+    Checkpoint's marker and hold nothing but generated tests are removed.
+
+    Returns (removed folder names, warnings).
+    """
+    removed, warnings = [], []
+    for folder in sorted(Path(root).glob(GENERATED_DIR_PREFIX + "*")):
+        if folder.is_symlink() or not folder.is_dir() or not (folder / GENERATED_MARKER).is_file():
+            continue
+        entries = list(folder.iterdir())
+        ours = all(
+            entry.is_file() and not entry.is_symlink()
+            and (entry.name == GENERATED_MARKER or entry.name.endswith(".test.js"))
+            for entry in entries
+        )
+        if not ours:
+            warnings.append(
+                f"Left the earlier generated test folder {folder.name}: it holds files "
+                "Checkpoint did not create."
+            )
+            continue
+        problems = [w for w in (_remove_file(entry) for entry in entries) if w]
+        try:
+            folder.rmdir()
+            removed.append(folder.name)
+        except OSError:
+            warnings.extend(problems or [f"Could not remove the earlier generated test folder {folder.name}."])
+    return removed, warnings
 
 def _case_name_from_report_path(file_name: str) -> str:
     """Convert a Vitest report filename back to its generated case name."""
@@ -706,17 +842,19 @@ def check_tests(
     run.report_path = str(report_path)
     report_path.unlink(missing_ok=True)
 
+    removed, stale_warnings = remove_stale_generated_directories(root)
+    run.removed_stale.extend(removed)
+    run.cleanup_warnings.extend(stale_warnings)
+    workspace = None
+
     try:
         node, vitest = _checkpoint_vitest_paths()
 
         # Keep generated tests under the codebase root so relative imports
         # continue to resolve as they did before repair was introduced.
-        with tempfile.TemporaryDirectory(
-            prefix="checkpoint-generated-tests-",
-            dir=root,
-        ) as temporary_directory:
+        with GeneratedTestDirectory(root) as workspace:
 
-            test_directory = Path(temporary_directory)
+            test_directory = workspace
 
             # Initial execution and subsequent repair attempts use the
             # same execution helper.
@@ -852,6 +990,12 @@ def check_tests(
     except (RuntimeError, OSError) as error:
         run.project_error = str(error)
 
+    finally:
+        if workspace is not None:
+            run.cleanup_warnings.extend(workspace.warnings)
+        for warning in run.cleanup_warnings:
+            progress(f"Warning: {warning}")
+
     return run
 
 
@@ -860,8 +1004,10 @@ def _execute_vitest(node, vitest, root, test_directory, cases, report_path):
 
     report_path.unlink(missing_ok=True)
 
+    # test_directory is the run's GeneratedTestDirectory, which records each
+    # file it writes so cleanup removes exactly those.
     test_paths = [
-        _write_test_file(test_directory, case)
+        test_directory.write(case)
         for case in cases
     ]
 
