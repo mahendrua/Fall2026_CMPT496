@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lsp.context import CodebaseContext, FileContext
+from lsp.freshness import compare, source_fingerprint
 from utils.output_redaction import OutputRedactionError, save_json
 from lsp.models import (
     DocumentSymbol,
@@ -29,11 +30,19 @@ from lsp.models import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+# 2: metadata records the project's source fingerprint (lsp/freshness.py).
+SCHEMA_VERSION = 2
 
 
 class ContextStorageError(Exception):
     """Raised when saved LSP context cannot be read or reconstructed."""
+
+
+class StaleContextError(ContextStorageError):
+    """Raised when saved LSP context no longer matches the project's source."""
+
+
+REFRESH_HINT = "Run Create LSP Context again to refresh it."
 
 
 def get_context_storage_dir(codebase_path: str | Path, output_dir=None) -> Path:
@@ -179,12 +188,17 @@ def save_codebase_context(
         },
     }
 
+    fingerprint = context.source_fingerprint
+    if fingerprint is None:
+        fingerprint = source_fingerprint(context.codebase_path)
+
     metadata = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "codebase_path": str(context.codebase_path.resolve()),
         "file_count": len(context.files),
         "languages": sorted(context.languages),
+        "source_fingerprint": fingerprint,
     }
 
     context_file = storage_dir / "context.json"
@@ -214,14 +228,23 @@ def save_codebase_context(
 def load_codebase_context(
     codebase_path: str | Path,
     output_dir=None,
+    check_freshness: bool = True,
 ) -> CodebaseContext | None:
     """
     Load previously collected LSP context.
+
+    Args:
+        codebase_path: The project the context must belong to.
+        output_dir: Optional application output directory.
+        check_freshness: Reject context whose source files have changed
+            since it was collected (lsp/freshness.py). Only reads the
+            project; never starts a language server.
 
     Returns:
         A reconstructed CodebaseContext, or None if no saved context exists.
 
     Raises:
+        StaleContextError: The project's source changed since collection.
         ContextStorageError: If the saved context is invalid or incompatible.
     """
 
@@ -245,8 +268,9 @@ def load_codebase_context(
 
         if metadata.get("schema_version") != SCHEMA_VERSION:
             raise ContextStorageError(
-                "Unsupported LSP context schema version: "
-                f"{metadata.get('schema_version')}"
+                "Saved LSP context was made by an older version of Checkpoint "
+                f"(schema {metadata.get('schema_version')}) and cannot be checked "
+                f"for changes. {REFRESH_HINT}"
             )
 
         saved_path = Path(metadata["codebase_path"]).resolve()
@@ -255,6 +279,20 @@ def load_codebase_context(
             raise ContextStorageError(
                 "Saved LSP context belongs to a different codebase."
             )
+
+        if check_freshness:
+            try:
+                changes = compare(metadata.get("source_fingerprint"), codebase_path)
+            except ValueError as exc:
+                raise ContextStorageError(
+                    f"Saved LSP context has no record of the source it was made from. {REFRESH_HINT}"
+                ) from exc
+
+            if changes.stale:
+                raise StaleContextError(
+                    "Saved LSP context is out of date: the project's source files changed "
+                    f"since it was created ({changes.summary()}). {REFRESH_HINT}"
+                )
 
         files = {
             relative_path: _deserialize_file_context(file_data)

@@ -37,6 +37,9 @@ including the "... not shown" note. It is a hard limit: that text is never
 longer than the budget. The prompt's own heading in front of it (such as
 "RETRIEVED LSP CONTEXT:") is not counted.
 
+Paths: every path printed goes through lsp.paths.prompt_path(), so prompts
+show project-relative paths and never the user's local folders.
+
 Truncation is logged as counts only (files, characters, a label such as a
 directory path); no source text or symbol names are logged.
 
@@ -50,6 +53,7 @@ import logging
 from pathlib import Path
 
 from lsp.context import FileContext
+from lsp.paths import prompt_path
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +129,11 @@ def _count(symbols) -> int:
     return sum(1 + _count(getattr(s, "children", None) or []) for s in symbols or [])
 
 
-def _location_line(item) -> str | None:
+def _location_line(item, root=None) -> str | None:
+    """A definition or reference location, with its path made prompt-safe."""
     try:
         location = item.location
-        return f"- {location.file_path}: line {location.range.start.line + 1}"
+        return f"- {prompt_path(location.file_path, root)}: line {location.range.start.line + 1}"
     except AttributeError:
         return None
 
@@ -137,6 +142,7 @@ def format_file_context(
     file_context: FileContext | None,
     max_symbols: int = MAX_SYMBOLS_PER_FILE,
     max_chars: int = MAX_FILE_CHARS,
+    root=None,
 ) -> str:
     """
     Format the LSP information for one file, within the per-file limits.
@@ -159,13 +165,13 @@ def format_file_context(
             if omitted:
                 sections.append(f"... {omitted} more symbol(s) not shown")
 
-        definitions = [line for line in map(_location_line, getattr(file_context, "definitions", None) or [])
+        definitions = [line for line in (_location_line(d, root) for d in getattr(file_context, "definitions", None) or [])
                        if line][:MAX_DEFINITIONS]
         if definitions:
             sections.append("Definitions:")
             sections.extend(definitions)
 
-        references = [line for line in map(_location_line, getattr(file_context, "references", None) or [])
+        references = [line for line in (_location_line(r, root) for r in getattr(file_context, "references", None) or [])
                       if line][:MAX_REFERENCES]
         if references:
             sections.append("References:")
@@ -292,6 +298,7 @@ def format_directory_context(
     files: dict,
     rel_dir: str,
     budget: int = DIRECTORY_LSP_BUDGET,
+    root=None,
 ) -> str:
     """
     LSP context for one directory's summary, within budget.
@@ -303,7 +310,7 @@ def format_directory_context(
     chosen = []
 
     for file_path, file_context in (files or {}).items():
-        normalized = Path(file_path).as_posix()
+        normalized = prompt_path(file_path, root)
         parent = Path(normalized).parent.as_posix()
         if rel_dir == "." or parent == rel_dir or parent.startswith(rel_dir + "/"):
             depth = 0 if parent == rel_dir or (rel_dir == "." and parent == ".") else normalized.count("/")
@@ -313,7 +320,7 @@ def format_directory_context(
 
     sections, compact = [], {}
     for _, path, file_context in chosen:
-        formatted = format_file_context(file_context)
+        formatted = format_file_context(file_context, root=root)
         if not formatted:
             continue
         sections.append((path, f"FILE: {path}\n{formatted}"))

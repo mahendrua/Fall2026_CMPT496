@@ -14,12 +14,11 @@ limit, so a slow or stuck server cannot hold up the step.
 
 import asyncio
 import logging
-import os
 from pathlib import Path
 
-from agent.crawl_config import prune
 from lsp.context import CodebaseContext
-from lsp.language import LSP_LANGUAGES, detect_language
+from lsp.freshness import lsp_source_files, source_fingerprint
+from lsp.language import detect_language
 from lsp.manager import LSPManager
 from lsp.symbols import TOTAL_TIMEOUT, lsp_enabled
 
@@ -67,20 +66,17 @@ async def collect_codebase_context(
         )
         return context
 
+    # Recorded before any file is read, so a file changed while collection
+    # runs makes the saved context stale rather than wrongly current.
+    context.source_fingerprint = source_fingerprint(codebase_path)
+
     files_by_language = {}
 
-    # Find files that have a registered LSP client.
-    for root, dirs, filenames in os.walk(codebase_path):
-        prune(root, dirs)
-
-        for filename in filenames:
-            language = detect_language(filename)
-
-            if language not in LSP_LANGUAGES:
-                continue
-
-            file_path = (Path(root) / filename).resolve()
-            files_by_language.setdefault(language, []).append(file_path)
+    # Find files that have a registered LSP client (the same files the
+    # freshness check looks at).
+    for file_path in lsp_source_files(codebase_path).values():
+        language = detect_language(file_path.name)
+        files_by_language.setdefault(language, []).append(file_path.resolve())
 
     if not files_by_language:
         context.warnings.append(

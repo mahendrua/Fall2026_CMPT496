@@ -24,7 +24,7 @@ from pathlib import Path
 from backend.progress_logging import progress, pipeline_progress
 
 from lsp.collector import collect_codebase_context_sync
-from lsp.context_storage import save_codebase_context, load_codebase_context, ContextStorageError
+from lsp.context_storage import save_codebase_context, load_codebase_context, ContextStorageError, StaleContextError
 from lsp.symbols import lsp_enabled
 
 
@@ -112,13 +112,19 @@ def load_lsp_context(codebase):
 
     None when CHECKPOINT_LSP is off, even if context was saved while it was
     on, so turning LSP off stops every step from using it. A saved context
-    that cannot be read is a warning, never a failed step.
+    that cannot be read, or whose source files changed since it was made
+    (lsp/freshness.py), is a warning, never a failed step: the step carries
+    on without LSP context. It is not refreshed here, because refreshing
+    starts language servers; the "Create LSP Context" step does that.
     """
     if not lsp_enabled():
         return None
 
     try:
         return load_codebase_context(codebase)
+    except StaleContextError as exc:
+        progress(f"Warning: {exc} This step continues without LSP context.")
+        return None
     except ContextStorageError as exc:
         progress(f"Warning: Could not load LSP context: {exc}")
         return None

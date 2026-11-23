@@ -348,7 +348,8 @@ class LSPManager:
         try:
             file_path.relative_to(self.codebase_path)
         except ValueError:
-            logger.warning("Skipping %s: it is outside the LSP workspace %s", file_path, self.codebase_path)
+            # File name only: the full paths would name the user's folders.
+            logger.warning("Skipping %s: it is outside the LSP workspace.", file_path.name)
             return None
 
         client = await self.start_client(language)

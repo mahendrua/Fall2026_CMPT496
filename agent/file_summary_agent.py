@@ -208,11 +208,14 @@ class FileSummaryAgent:
 
                     logger.info(
                         "LSP context for %s: %s",
-                        fp,
+                        Path(fp).name,
                         "available" if file_context else "unavailable"
                     )
 
-                    return await _summarize_one(self.structured_llm, fp, file_context=file_context)
+                    return await _summarize_one(
+                        self.structured_llm, fp, file_context=file_context,
+                        lsp_root=getattr(lsp_context, "codebase_path", None),
+                    )
             return await asyncio.gather(*(guarded(fp) for fp in batch))
 
         results = self._loop.run_until_complete(run_batch())
@@ -331,11 +334,11 @@ def _empty_file_summary(file_path: str) -> FileSummaryOutput:
     )
 
 
-async def _summarize_one(structured_llm, file_path: str, file_context: FileContext | None = None):
+async def _summarize_one(structured_llm, file_path: str, file_context: FileContext | None = None, lsp_root=None):
     progress(f'Summarizing: {file_path}')
     try:
         contents = Path(file_path).read_text(encoding="utf-8", errors="replace")
-        lsp_context_str = format_file_context(file_context)
+        lsp_context_str = format_file_context(file_context, root=lsp_root)
         if _source_text_is_blank(contents):
             return file_path, _empty_file_summary(file_path), None
         messages = [

@@ -1560,7 +1560,10 @@ Show how the parts connect and the overall shape of the system, not just what ea
         # Bounded (H6): the directory's own files first, then subdirectories,
         # shallowest first, within DIRECTORY_LSP_BUDGET; files that do not fit
         # are listed by name. See lsp/formatter.py.
-        return format_directory_context(getattr(lsp_context, "files", None) or {}, rel_dir)
+        return format_directory_context(
+            getattr(lsp_context, "files", None) or {}, rel_dir,
+            root=getattr(lsp_context, "codebase_path", None),
+        )
 
 if __name__ == "__main__":
     """

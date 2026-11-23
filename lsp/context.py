@@ -30,6 +30,10 @@ class CodebaseContext:
     languages: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
 
+    # The project's LSP source files when collection started (see
+    # lsp/freshness.py), saved so a later load can tell if they changed.
+    source_fingerprint: dict | None = None
+
     def get_file_context(self, file_path: str | Path):
         path = Path(file_path)
 

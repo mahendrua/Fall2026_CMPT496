@@ -6,6 +6,7 @@ from pathlib import Path
 
 from lsp.context import CodebaseContext
 from lsp.formatter import RETRIEVED_LSP_BUDGET, fit_sections, format_file_context, top_level_names
+from lsp.paths import local_path, prompt_path
 
 
 def retrieve_lsp_context(
@@ -35,7 +36,8 @@ def retrieve_lsp_context(
         def lookup(path):
             """A file's context and its key, or (None, None) for a bad path."""
             try:
-                file_context = lsp_context.get_file_context(path)
+                # Servers report locations as file:// URIs.
+                file_context = lsp_context.get_file_context(local_path(path))
                 if file_context is None:
                     return None, None
                 return file_context, str(Path(file_context.file_path).resolve())
@@ -80,20 +82,23 @@ def retrieve_lsp_context(
         # rule's own files are the most relevant, so they are kept in full
         # first when the budget runs short.
         sections, compact = [], {}
+        root = lsp_context.codebase_path
 
         for tag, contexts in (("SOURCE", source_contexts), ("RELATED", related_contexts)):
             for key, file_context in contexts.items():
-                formatted = format_file_context(file_context)
+                formatted = format_file_context(file_context, root=root)
+                # Project-relative: the absolute path names the user's folders.
+                shown_path = prompt_path(file_context.file_path, root)
 
                 if formatted:
                     sections.append((key, (
                         f"[LSP {tag} FILE]\n"
-                        f"File: {file_context.file_path}\n"
+                        f"File: {shown_path}\n"
                         f"{formatted}"
                     )))
                     names = top_level_names(file_context)
                     compact[key] = (
-                        f"[LSP {tag} FILE] {file_context.file_path} — "
+                        f"[LSP {tag} FILE] {shown_path} — "
                         + (", ".join(names) if names else "(no top-level symbols)")
                     )
 
