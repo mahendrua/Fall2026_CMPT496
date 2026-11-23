@@ -1251,11 +1251,11 @@ async def _generate_single_test(
 ### [STRICT EXECUTION CONSTRAINTS - DO NOT VIOLATE]
 ---
 - **FULL IMPORTS:** The import statement must be full and complete and with correct syntax in the target programming language. (Example: C# statement = using **import**;) (Example: JavaScript statement = import **import**;)
-- **ONE TEST ONLY:** `unit_test` must contain exactly one method with a single [Fact] or [Theory] attribute. Do not write a class, nested classes, or additional test methods. If the rule has several conditions, pick the single most important one.
+- **ONE TEST ONLY:** `unit_test` must contain exactly one test, in the form the FRAMEWORK-SPECIFIC RULES above require for the target language. Do not add further tests. If the rule has several conditions, pick the single most important one.
 - **IMPORTS STRUCTURE:** Return any required import/using statements in the structured output field `imports` as an array of strings (one statement per entry). Do not include import lines inside the `unit_test` field; `unit_test` must contain only the test code.
 - **NO DUPLICATION:** Create a completely unique method name that describes this rule. Do not copy an existing test title.
 - **NO INVENTIONS:** Do not hallucinate or invent helper classes, mock interfaces, or functions that are absent from the provided context. Use the exact signatures present.
-- **PUBLIC API ONLY:** The test lives in a separate test project, so it can only use public types and members. Anything internal or private will not compile, even if it appears in the context. Do not use anything that cannot be imported or publicly utilized.
+- **ACCESSIBLE API ONLY:** Use only types, functions and members that a test in the target language can import and call from outside the code under test, as the FRAMEWORK-SPECIFIC RULES above describe. Do not use anything the test cannot import or access, even if it appears in the context.
 - **NO TEXT EXTRACTION:** The test must contain functioning assertions that exercise the rule logic—do not just repeat the text of the rule in a comment or string.
 - **FORMATTING:** Use standard Unix line breaks (\\n) and canonical indentation to format the generated method code perfectly. Do not use (\\\\n)
 - **LSP CONTEXT:** Use LSP symbols, definitions, and references to understand code structure, locate related implementations, and identify relationships between files.

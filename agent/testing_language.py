@@ -8,46 +8,83 @@ from pathlib import Path
 
 from agent.crawl_config import prune
 
+# Markers that say which language a generated test is written in.
+#
+# strong: syntax only this language's tests use. They decide the language,
+#     and strong markers from two languages in one test are a conflict.
+# weak: syntax this language shares with others, such as JUnit 5's @Test
+#     (Java and Kotlin), `using X` (C# and C++'s `using namespace`) and bare
+#     it(...)/test(...)/expect(...) calls, which any language can contain as
+#     ordinary function calls. They only count when no strong marker is
+#     present, so shared syntax alone never causes a conflict.
+# raw: strong markers checked against the text as written. Comments and
+#     string literals are removed before the other markers are checked, and
+#     these contain a string literal or start with `#`.
 LANGUAGE_CONFIG = {
     "python": {
         "suffixes": {".py"},
         "framework": "pytest",
-        "body_patterns": (
+        "strong_markers": (
             re.compile(r"\b(?:async\s+)?def\s+test_\w+"),
             re.compile(r"\b(?:import\s+pytest\b|from\s+pytest\b)"),
         ),
+        "weak_markers": (),
+        "raw_markers": (),
     },
     "csharp": {
         "suffixes": {".cs"},
         "framework": "xunit",
-        "body_patterns": (
+        "strong_markers": (
             re.compile(r"\[\s*(?:Fact|Theory)\s*\]"),
+        ),
+        "weak_markers": (
             re.compile(r"\busing\s+[\w.]+"),
         ),
+        "raw_markers": (),
     },
     "javascript": {
         "suffixes": {".js", ".jsx", ".mjs", ".cjs"},
         "framework": "vitest",
-        "body_patterns": (
-            re.compile(r"\b(?:describe|it|test|expect)\s*(?:\.\w+)?\s*\("),
-            re.compile(r"\b(?:vi|vitest)\."),
+        "strong_markers": (
+            re.compile(r"(?<![.\w])(?:vi|vitest)\.\w+"),
+        ),
+        "weak_markers": (
+            # Not after a dot: validator.test(5) is a method call, not Vitest.
+            re.compile(r"(?<![.\w])(?:describe|it|test|expect)\s*(?:\.\w+)?\s*\("),
+        ),
+        "raw_markers": (
+            re.compile(
+                r"\bfrom\s*['\"]vitest['\"]"
+                r"|\brequire\s*\(\s*['\"]vitest['\"]\s*\)"
+            ),
         ),
     },
     "java": {
         "suffixes": {".java"},
         "framework": "junit5",
-        "body_patterns": (
+        "strong_markers": (
+            # A JUnit test method: @Test, then a Java `void name(` signature.
+            # Kotlin functions are declared with `fun`, never `void`.
+            re.compile(r"@\s*Test\b(?:\s*@\s*\w+(?:\([^)]*\))?)*\s*(?:(?:public|protected|private|static|final)\s+)*void\s+\w+\s*\("),
+            # Java import statements end with a semicolon; Kotlin's do not.
+            re.compile(r"\bimport\s+(?:static\s+)?org\.junit\.jupiter[\w.*]*\s*;"),
+        ),
+        "weak_markers": (
             re.compile(r"@\s*Test\b"),
             re.compile(r"\bimport\s+org\.junit\.jupiter\b"),
         ),
+        "raw_markers": (),
     },
     "c": {
         "suffixes": {".c"},
         "framework": "unity",
-        "body_patterns": (
+        "strong_markers": (
             re.compile(r"\bvoid\s+test_\w+\s*\(\s*void\s*\)"),
             re.compile(r"\bTEST_ASSERT_[A-Z0-9_]+\s*\("),
-            re.compile(r'#\s*include\s*[<"]unity\.h[>"]'),
+        ),
+        "weak_markers": (),
+        "raw_markers": (
+            re.compile(r'^\s*#\s*include\s*[<"]unity\.h[>"]', re.MULTILINE),
         ),
     },
     "cpp": {
@@ -56,18 +93,26 @@ LANGUAGE_CONFIG = {
             ".hpp", ".hh", ".hxx", ".h++", ".H",
         },
         "framework": "googletest",
-        "body_patterns": (
+        "strong_markers": (
             re.compile(r"\b(?:TEST|TEST_F|TEST_P)\s*\("),
-            re.compile(r"#\s*include\s*[<\"]gtest/gtest\.h[>\"]"),
+        ),
+        "weak_markers": (),
+        "raw_markers": (
+            re.compile(r'^\s*#\s*include\s*[<"]gtest/gtest\.h[>"]', re.MULTILINE),
         ),
     },
 
     "kotlin": {
         "suffixes": {".kt"},
         "framework": "junit5",
-        "body_patterns": (
+        "strong_markers": (
+            # Kotlin declares functions with `fun`, including backticked names.
+            re.compile(r"\bfun\s+(?:\w+|`[^`\n]+`)\s*\("),
+        ),
+        "weak_markers": (
             re.compile(r"@\s*Test\b"),
-            re.compile(r"\bfun\s+\w+\s*\("),
+        ),
+        "raw_markers": (
             re.compile(r"\bimport\s+kotlin(?:\.test)?\."),
         ),
     },
@@ -479,53 +524,63 @@ def _path_language_from_tests(tests) -> str | None:
         raise
 
 
-def _body_signals(text: str) -> set[str]:
+def _body_signals(text: str) -> tuple[set[str], set[str]]:
+    """
+    The languages a test's markers point to: (strong, weak).
+
+    See LANGUAGE_CONFIG for what makes a marker strong or weak.
+    """
     visible = _without_comments_and_strings(text)
-    detected = set()
+    strong = set()
+    weak = set()
 
     for language, config in LANGUAGE_CONFIG.items():
-        if any(
-            pattern.search(visible)
-            for pattern in config["body_patterns"]
+        if any(pattern.search(visible) for pattern in config["strong_markers"]) or any(
+            pattern.search(text) for pattern in config["raw_markers"]
         ):
-            detected.add(language)
+            strong.add(language)
+        elif any(pattern.search(visible) for pattern in config["weak_markers"]):
+            weak.add(language)
 
-    # Kotlin and Java both use the JUnit 5 @Test annotation.
-    # Kotlin-specific syntax provides stronger language evidence.
-    kotlin_specific = (
-        re.search(r"\bfun\s+\w+\s*\(", visible)
-        or re.search(r"\bimport\s+kotlin(?:\.test)?\.", text)
-    )
+    return strong, weak
 
-    if kotlin_specific:
-        detected.add("kotlin")
-        detected.discard("java")
 
-    # The Vitest import contains a string literal, so inspect the original
-    # text separately rather than the comment/string-stripped text.
-    if re.search(
-        r"\bfrom\s*['\"]vitest['\"]"
-        r"|\brequire\s*\(\s*['\"]vitest['\"]\s*\)",
-        text,
-    ):
-        detected.add("javascript")
+def _test_body_language(test) -> str | None:
+    """
+    The language one generated test is written in, or None when its body
+    does not say.
 
-    return detected
+    Strong markers decide; strong markers from two languages are a conflict.
+    Without any, weak markers decide only when they all point to one
+    language: @Test alone could be Java or Kotlin, so it decides nothing and
+    the source paths are used instead.
+    """
+    strong, weak = _body_signals(_test_source_text(test))
+
+    if len(strong) > 1:
+        detected = ", ".join(sorted(strong))
+        raise ValueError(
+            "Cannot determine a test language because a generated test "
+            f"contains conflicting language markers: {detected}."
+        )
+
+    if strong:
+        return next(iter(strong))
+
+    if len(weak) == 1:
+        return next(iter(weak))
+
+    return None
+
 
 def _body_language_from_tests(tests) -> str | None:
     detected_languages = set()
 
     for test in tests:
-        signals = _body_signals(_test_source_text(test))
+        language = _test_body_language(test)
 
-        if len(signals) > 1:
-            detected = ", ".join(sorted(signals))
-            raise ValueError(
-                "Cannot determine a test language because a generated test "
-                f"contains conflicting language markers: {detected}."
-            )
-
-        detected_languages.update(signals)
+        if language:
+            detected_languages.add(language)
 
     if len(detected_languages) > 1:
         detected = ", ".join(sorted(detected_languages))
@@ -618,10 +673,17 @@ PYTHON / PYTEST REQUIREMENTS:
     if target_language == "csharp":
         return """
 C# / XUNIT REQUIREMENTS:
-- Return one xUnit test method in `unit_test`, including `[Fact]` or `[Theory]`.
+- Return exactly one xUnit test method in `unit_test`, with a single `[Fact]`
+  or `[Theory]` attribute. Do not write a class, nested classes, or
+  additional test methods.
 - Put every required C# `using` directive in the `imports` array.
 - Use only xUnit assertions and public APIs shown in the supplied source.
-- Do not use Moq, FluentAssertions, or other test packages.
+- The test lives in a separate test project, so it can only use public
+  types and members. Anything internal or private will not compile, even if
+  it appears in the context.
+- Only xUnit is installed in the test project. Do not use Moq,
+  FluentAssertions, Xunit.SkippableFact, or other test packages, even if the
+  codebase's own tests do.
 """
 
     if target_language == "javascript":
