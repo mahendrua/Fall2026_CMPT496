@@ -743,7 +743,7 @@ Prompt: {temp_prompt}
             key = workflow.workflow_name
             if err is not None or grade is None:
                 logger.info(f"Grading failed for workflow {workflow.workflow_name}: {err}; treating as ambiguous")
-                decisions[key] = CorrectorOutput("ambiguous", "Error: No reasoning")      # safe fallback: keep context and add web results
+                decisions[key] = CorrectorOutput(decision="ambiguous", reasoning="Error: No reasoning")      # safe fallback: keep context and add web results
             else:
                 decisions[key] = grade
                 logger.info(f"Workflow {workflow.workflow_name}: {grade.decision} - {grade.reasoning}")
@@ -805,7 +805,7 @@ Prompt: {temp_prompt}
                 # leaves the model nothing real to test against.
                 workflow_contexts[key] = {**context, "web_context": web_chunks}
             except Exception as e:
-                logger.warning(f"Web context failed for rule {rule.id}: {e}")
+                logger.warning(f"Web context failed for workflow {key}: {e}")
                 workflow_contexts[key] = context   # fall back to codebase context only
 
         return {"workflow_contexts": workflow_contexts}
