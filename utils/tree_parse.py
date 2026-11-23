@@ -44,13 +44,23 @@ C_FUNCTION_QUERY = """
 
 # TypeScript/TSX functions, methods, and functions assigned to a variable
 # (`const total = (items) => ...`, `const f = function () {...}`).
+#
+# Functions held in variables are matched only at the top level of a file
+# (exported or not): a helper declared inside another function is already
+# part of that function's chunk.
+_VARIABLE_FUNCTION = """
+        (variable_declarator
+            name: (identifier) @name
+            value: [(arrow_function) (function_expression)]) @chunk"""
+VARIABLE_FUNCTION_QUERY = f"""
+    (program (lexical_declaration {_VARIABLE_FUNCTION}))
+    (program (variable_declaration {_VARIABLE_FUNCTION}))
+    (export_statement declaration: (lexical_declaration {_VARIABLE_FUNCTION}))
+"""
 TS_FUNCTION_QUERY = """
     (function_declaration name: (identifier) @name) @chunk
     (method_definition name: (property_identifier) @name) @chunk
-    (variable_declarator
-        name: (identifier) @name
-        value: [(arrow_function) (function_expression)]) @chunk
-"""
+""" + VARIABLE_FUNCTION_QUERY
 
 # C++ functions and methods: free functions, in-class methods
 # (field_identifier), out-of-class definitions (`Order::price`), destructors
@@ -141,7 +151,7 @@ LANGUAGE_DICT = {
             (function_declaration name: (identifier) @name) @chunk
             (method_definition name: (property_identifier) @name) @chunk
             (pair key: (property_identifier) @name) @chunk
-        """,
+        """ + VARIABLE_FUNCTION_QUERY,
         "container_type": "class_declaration",
         "property_type": "pair",
         "import_query": "(import_statement) @import",
@@ -352,7 +362,18 @@ def parse_dir(dirpath: str) -> list[CodeBundle]:
         for filepath in (p for p in found if p.suffix.lower() == ext):
             code_bytes = read_source_bytes(filepath)
             tree = parsers[ext].parse(code_bytes)
-            bundle = CodeBundle(path = filepath, content = code_bytes, tree = tree, language = LANGUAGE_DICT[ext]["name"])
+            language = LANGUAGE_DICT[ext]["name"]
+
+            # .h is shared by C and C++. It is read as C; a header that only
+            # parses as C++ (classes, namespaces, templates) is read as C++
+            # instead of being skipped for "syntax errors". Valid C headers
+            # never take this path.
+            if ext == ".h" and tree.root_node.has_error:
+                cpp_tree = parsers[".hpp"].parse(code_bytes)
+                if not cpp_tree.root_node.has_error:
+                    tree, language = cpp_tree, LANGUAGE_DICT[".hpp"]["name"]
+
+            bundle = CodeBundle(path = filepath, content = code_bytes, tree = tree, language = language)
             bundle_list.append(bundle)
 
     return bundle_list
@@ -387,6 +408,13 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
     
     ext = bundle.path.suffix.lower()
     config = LANGUAGE_DICT.get(ext)
+
+    # A .h header parsed as C++ (see parse_dir) uses the C++ queries.
+    if config is not None and config["name"] != bundle.language:
+        config = next(
+            (entry for entry in LANGUAGE_DICT.values() if entry["name"] == bundle.language),
+            None,
+        )
 
     if bundle.tree.root_node.has_error:
         print(
@@ -435,7 +463,21 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
                     chunk_node,
                     config["container_type"]
                 )
-                
+
+            name = name_node.text.decode("utf-8")
+
+            # C++ out-of-class definitions (`int shop::Order::price()`) name
+            # their class in the qualifier, not by nesting: split it into the
+            # container (`shop::Order`) and the member (`price`).
+            if (
+                bundle.language == "cpp"
+                and name_node.type == "qualified_identifier"
+                and parent_container == "Global"
+            ):
+                scope, _, member = name.rpartition("::")
+                if scope and member:
+                    parent_container, name = scope, member
+
             code_text = bundle.content[chunk_node.start_byte:chunk_node.end_byte].decode("utf-8")
             
             # Handle Property Grouping
@@ -451,7 +493,7 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
 
             # Standard Chunk Extraction
             chunk = {
-                "name": name_node.text.decode("utf-8"),
+                "name": name,
                 "code": code_text,
                 "container": parent_container,
                 "file": str(bundle.path),

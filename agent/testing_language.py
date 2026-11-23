@@ -969,6 +969,40 @@ C / UNITY INTEGRATION TEST REQUIREMENTS:
   JavaScript, Python, pytest, or xUnit syntax.
 """
 
+    if target_language == "cpp":
+        return """\
+C++ / GOOGLE TEST INTEGRATION TEST REQUIREMENTS:
+
+- Generate exactly one complete GoogleTest integration test in the
+  integration_test field.
+- Use TEST(IntegrationSuiteName, TestName) to define it. Name the suite
+  after the workflow (for example CheckoutWorkflowIntegration) so it does
+  not clash with other generated tests: every generated test is compiled
+  into the same test executable.
+- Prefer TEST. Use TEST_F only when the workflow needs shared setup; then
+  define the fixture class in integration_test, before the test, and give it
+  a name unique to this workflow.
+- Do not generate a main function, a test runner, or
+  testing::InitGoogleTest. The test harness links GoogleTest's main.
+- Use GoogleTest assertions such as EXPECT_EQ, ASSERT_EQ, EXPECT_TRUE,
+  ASSERT_TRUE, EXPECT_FALSE, EXPECT_THROW, and ASSERT_NO_THROW.
+- Put every required C++ include directive in the imports array.
+- Each imports entry must be a complete #include directive.
+- Include only real project headers and use only public classes,
+  constructors, functions, and methods supported by the supplied source.
+- Preserve the actual namespaces, class names, constructors, and method names.
+- Test interactions between multiple application components where possible.
+- Exercise an actual application workflow from start to finish rather
+  than a single isolated function.
+- Use the application's real objects and existing initialization code
+  supported by the retrieved source context.
+- Do not invent functions, classes, constructors, or APIs.
+- Do not modify the project's CMake configuration or introduce dependencies.
+- Do not use Catch2, doctest, CUnit, or other testing frameworks.
+- Use valid C++ syntax and the project's supported C++ standard.
+- Do not use Python, C#, Java, JavaScript, pytest, xUnit, or Unity syntax.
+"""
+
     if target_language == "kotlin":
         return """\
 KOTLIN / JUNIT 5 INTEGRATION TEST REQUIREMENTS:

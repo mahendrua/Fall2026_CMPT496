@@ -142,7 +142,8 @@ def test_cpp_functions_methods_and_containers_are_indexed():
     )
 
     assert chunks(".cpp", source) == [
-        ("total", "Order"), ("~Order", "Order"), ("Order::price", "Global"),
+        # Out-of-class definitions take their class from the qualifier (Step 7).
+        ("total", "Order"), ("~Order", "Order"), ("price", "Order"),
         ("name", "Global"), ("label", "Global"), ("norm", "Point"),
     ]
 
@@ -223,7 +224,7 @@ def directory_files(n_root=3, n_sub=60, methods=12):
 def test_root_directory_context_fits_its_budget_and_lists_what_it_cannot_show():
     text = formatter.format_directory_context(directory_files(), ".")
 
-    assert len(text) <= formatter.DIRECTORY_LSP_BUDGET + 200
+    assert len(text) <= formatter.DIRECTORY_LSP_BUDGET
     # The directory's own files come first, in full.
     assert text.startswith("FILE: Root0.cs\nLanguage: csharp")
     # Some files are listed by name only, the rest counted: nothing vanishes silently.
@@ -270,7 +271,7 @@ def test_retrieval_keeps_the_rules_own_file_first_within_budget(tmp_path):
     items = retrieve_lsp_context(context, ["Pricing.cs"], max_chars=3_000)
 
     assert items[0].startswith("[LSP SOURCE FILE]") and "Class1" in items[0]
-    assert sum(map(len, items)) <= 3_000 + 200
+    assert len("\n\n".join(items)) <= 3_000
     assert any(line.startswith("[LSP RELATED FILE]") and " — " in line for line in items)  # listed by name
     assert items == retrieve_lsp_context(context, ["Pricing.cs"], max_chars=3_000)    # deterministic
 

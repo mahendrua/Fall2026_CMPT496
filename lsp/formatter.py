@@ -31,6 +31,12 @@ output), so a large codebase cannot flood a prompt:
   are listed in one compact line each (their top-level symbol names), and any
   still left over are counted, so the model always knows what exists.
 
+What a budget covers: exactly the text that reaches the prompt, that is the
+returned items joined with blank lines ("\\n\\n", as every agent joins them),
+including the "... not shown" note. It is a hard limit: that text is never
+longer than the budget. The prompt's own heading in front of it (such as
+"RETRIEVED LSP CONTEXT:") is not counted.
+
 Truncation is logged as counts only (files, characters, a label such as a
 directory path); no source text or symbol names are logged.
 
@@ -184,6 +190,25 @@ def top_level_names(file_context: FileContext | None, limit: int = MAX_NAMES_PER
     return [name for name in names if name][:limit]
 
 
+SEPARATOR = "\n\n"
+TRUNCATED = "\n... (truncated)"
+
+
+def omitted_note(count: int) -> str:
+    return f"... LSP context for {count} more file(s) not shown (prompt size limit)."
+
+
+def _cut(text: str, limit: int) -> str:
+    """text shortened to at most limit characters, at a line break, marked."""
+    if len(text) <= limit:
+        return text
+    room = limit - len(TRUNCATED)
+    if room <= 0:
+        return ""
+    cut = text.rfind("\n", 0, room)
+    return text[: cut if cut > 0 else room] + TRUNCATED
+
+
 def fit_sections(
     sections: list[tuple[str, str]],
     budget: int,
@@ -195,51 +220,71 @@ def fit_sections(
     Keeps prompt sections within a character budget, in the order given
     (the caller puts the most relevant first).
 
+    The budget is strict and covers exactly what the caller puts in the
+    prompt: the returned texts joined with blank lines (SEPARATOR), including
+    the closing note. It does not include the heading the prompt places in
+    front (such as "RETRIEVED LSP CONTEXT:").
+
     Args:
         sections: (key, full text) pairs in priority order.
-        budget: Characters for all the returned text together.
+        budget: Characters for SEPARATOR.join(result).
         compact: Optional one-line summary per key, used for sections that do
             not fit in full, so the model still sees that they exist.
         label: Names the prompt section in the truncation log (no content).
 
     Returns:
         Texts to include, in order: full sections, then compact lines, then a
-        final line counting anything left out entirely.
+        final line counting anything left out entirely. The first section is
+        shortened rather than dropped when it alone is over the budget.
     """
     compact = compact or {}
-    out, used = [], 0
-    full_limit = int(budget * FULL_SECTION_SHARE)
-    index = 0
+    if not sections or budget <= 0:
+        return []
+
+    everything = [text for _, text in sections]
+    if len(SEPARATOR.join(everything)) <= budget:
+        return everything
+
+    # Room for the closing note in the worst case, so it always fits.
+    limit = budget - len(SEPARATOR) - len(omitted_note(len(sections)))
+    full_limit = min(limit, int(budget * FULL_SECTION_SHARE))
+    out, used, index = [], 0, 0
+
+    def cost(text):
+        return len(text) + (len(SEPARATOR) if out else 0)
 
     while index < len(sections):
-        key, text = sections[index]
-        if used + len(text) > (full_limit if index else budget):
+        text = sections[index][1]
+        if used + cost(text) > (full_limit if out else limit):
+            if not out:
+                text = _cut(text, limit)
+                if text:
+                    out.append(text)
+                    used += len(text)
+                    index += 1
             break
+        used += cost(text)
         out.append(text)
-        used += len(text) + 2
         index += 1
 
     full = index
-    listed = 0
     while index < len(sections):
-        key, _ = sections[index]
-        line = compact.get(key)
-        if line is None or used + len(line) > budget:
+        line = compact.get(sections[index][0])
+        if line is None or used + cost(line) > limit:
             break
+        used += cost(line)
         out.append(line)
-        used += len(line) + 1
-        listed += 1
         index += 1
 
+    listed = index - full
     left = len(sections) - index
     if left:
-        out.append(f"... LSP context for {left} more file(s) not shown (prompt size limit).")
+        out.append(omitted_note(left))
 
-    if full < len(sections):
-        logger.info(
-            "%s truncated: %d of %d file(s) in full, %d listed by name, %d omitted (budget %d chars).",
-            label, full, len(sections), listed, left, budget,
-        )
+    logger.info(
+        "%s truncated: %d of %d file(s) in full, %d listed by name, %d omitted (budget %d chars).",
+        label, full, len(sections), listed, left, budget,
+    )
     return out
 
 
