@@ -64,6 +64,9 @@ class CSharpClient(LSPClient):
     Common LSP functionality is inherited from LSPClient.
     """
 
+    # Checked on PATH before starting (see LSPManager.start_client).
+    SERVER_PROGRAM = "csharp-ls"
+
     def __init__(self, workspace_path: str | Path):
         super().__init__(
             workspace_path=workspace_path,

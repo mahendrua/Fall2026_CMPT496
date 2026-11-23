@@ -22,7 +22,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from agent.llm import ENV_PATH
-from lsp.manager import LSPManager, describe_error
+from lsp.manager import LSPManager, describe_error, prepare_lsp_client
 
 logger = logging.getLogger(__name__)
 
@@ -241,17 +241,10 @@ def _real_manager_factory():
     """
     The real LSPManager, once lsp-client can be imported.
 
-    lsp-client reads LSP_CLIENT_DISABLE_AUTO_INSTALLATION once, when it is
-    first imported. Without it, a missing server makes lsp-client run
-    `npm install -g`, `go install` or `rustup` on the user's machine.
+    prepare_lsp_client() turns off lsp-client's automatic installation of
+    language servers and silences its own logger before importing it.
     """
-    os.environ.setdefault("LSP_CLIENT_DISABLE_AUTO_INSTALLATION", "true")
-
-    import lsp_client  # noqa: F401  (ImportError: not installed)
-    from loguru import logger as lsp_client_log
-
-    # lsp-client logs each of its own steps; the warnings here say what matters.
-    lsp_client_log.disable("lsp_client")
+    prepare_lsp_client()
 
     return LSPManager
 

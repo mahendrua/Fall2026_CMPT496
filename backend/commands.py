@@ -25,6 +25,7 @@ from backend.progress_logging import progress, pipeline_progress
 
 from lsp.collector import collect_codebase_context_sync
 from lsp.context_storage import save_codebase_context, load_codebase_context, ContextStorageError
+from lsp.symbols import lsp_enabled
 
 
 # ---------------------------------------------------------
@@ -85,6 +86,42 @@ def skipped_diagrams_message(skipped):
         f"diagram text: {', '.join(skipped)}. Everything else was created, "
         "and the PDF marks where each skipped diagram would be."
     )
+
+
+LSP_OFF_MESSAGE = (
+    "Code navigation (LSP) is off, so no LSP context was created. To turn it "
+    "on, add CHECKPOINT_LSP=on to .env and install the language server for "
+    "the project's language (see lsp/README.md)."
+)
+
+# Per-file LSP warnings shown on the Complete screen; the rest are counted.
+MAX_LSP_WARNINGS_SHOWN = 5
+
+
+def lsp_warning_message(warnings):
+    """The collection's warnings in a few lines, for the Complete screen."""
+    shown = list(warnings[:MAX_LSP_WARNINGS_SHOWN])
+    if len(warnings) > len(shown):
+        shown.append(f"... and {len(warnings) - len(shown)} more.")
+    return "Code navigation (LSP) warnings:\n" + "\n".join(shown)
+
+
+def load_lsp_context(codebase):
+    """
+    The saved LSP context for an agent step, or None.
+
+    None when CHECKPOINT_LSP is off, even if context was saved while it was
+    on, so turning LSP off stops every step from using it. A saved context
+    that cannot be read is a warning, never a failed step.
+    """
+    if not lsp_enabled():
+        return None
+
+    try:
+        return load_codebase_context(codebase)
+    except ContextStorageError as exc:
+        progress(f"Warning: Could not load LSP context: {exc}")
+        return None
 
 
 RAG_PIPELINES = ("simple", "adaptive", "corrective")
@@ -540,11 +577,7 @@ class Commands:
         def task():
             progress("Generating file summaries...")
 
-            try:
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             result = FileSummaryAgent().run(codebase,lsp_context=lsp_context)
             failed = result.get("failed_files") or []
@@ -563,22 +596,68 @@ class Commands:
     # -----------------------------------------------------
 
     def generate_lsp_context(self, codebase: str, individualStep=True):
+        """
+        Collect and save LSP context for the codebase, when CHECKPOINT_LSP is on.
+
+        LSP is optional, so this step never stops the full pipeline:
+        - off: skipped. The "Create LSP Context" button says how to turn it
+          on; the full pipeline skips it quietly. It is never turned on here.
+        - on, but no server could be used: succeeds with a warning saying why.
+        - on, and the context cannot be saved: the button reports a failure;
+          the full pipeline carries on without LSP context, with a warning.
+        """
+
         def task():
+            if not lsp_enabled():
+                progress("Code navigation (LSP) is off; skipping LSP context.")
+                result = {
+                    "success": True,
+                    "message": LSP_OFF_MESSAGE,
+                    "lsp_enabled": False,
+                    "skipped": True,
+                    "files_collected": 0,
+                    "languages": [],
+                    "warnings": [],
+                }
+                # Only a click on the button asked for LSP: say why nothing
+                # happened. A full run with LSP off is the normal case.
+                if individualStep:
+                    result["warning"] = LSP_OFF_MESSAGE
+                return result
+
             progress("Generating LSP context...")
 
             # Collect LSP information from the codebase.
-            context = collect_codebase_context_sync(codebase)
+            context = collect_codebase_context_sync(codebase, enabled=True)
 
-            # Save the collected context for use by other agents.
-            context_file = save_codebase_context(context)
-
-            return {
+            result = {
                 "success": True,
+                "lsp_enabled": True,
+                "skipped": False,
                 "files_collected": len(context.files),
                 "languages": sorted(context.languages),
                 "warnings": context.warnings,
-                "context_file": str(context_file)
             }
+
+            # Save the collected context for use by other agents.
+            try:
+                result["context_file"] = str(save_codebase_context(context))
+            except ContextStorageError as exc:
+                if individualStep:
+                    raise
+                message = f"LSP context could not be saved, so the run continued without it: {exc}"
+                progress(f"Warning: {message}")
+                return dict(result, message=message, warning=message)
+
+            if context.files:
+                result["message"] = f"Collected LSP context for {len(context.files)} file(s)."
+            else:
+                result["message"] = "No LSP context was collected."
+
+            if context.warnings:
+                result["warning"] = lsp_warning_message(context.warnings)
+
+            return result
 
         return self._run_command(
             "generate_lsp_context",
@@ -596,11 +675,7 @@ class Commands:
 
         def task():
 
-            try:
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             progress("Generating directory summaries...")
             return DirectoryAgent().run(codebase, lsp_context=lsp_context)
@@ -661,11 +736,7 @@ class Commands:
             )
 
 
-            try: 
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             BRAgent().run(
                 candidates,
@@ -763,11 +834,7 @@ class Commands:
                 return no_rules_result("unit")
 
 
-            try: 
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             final_state = UTAgent().run(
                 input_rules,
@@ -874,11 +941,7 @@ class Commands:
             for test in raw_tests:
                 input_tests.append(UnitTest.model_validate(test))
 
-            try: 
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             final_state = UTVAgent().run(
                 input_tests,
@@ -972,11 +1035,7 @@ class Commands:
             if not input_rules:
                 return no_rules_result("integration")
             
-            try: 
-                lsp_context = load_codebase_context(codebase)
-            except ContextStorageError as exc:
-                progress(f"Warning: Could not load LSP context: {exc}")
-                lsp_context = None
+            lsp_context = load_lsp_context(codebase)
 
             result = ITAgent().run(
                 input_rules,

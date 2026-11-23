@@ -36,5 +36,8 @@ class CClient(LSPClient):
     C language specific client
     """
 
+    # Checked on PATH before starting (see LSPManager.start_client).
+    SERVER_PROGRAM = "clangd"
+
     def __init__(self, workspace_path):
         super().__init__(workspace_path = workspace_path, client_class = CLSPCLient)

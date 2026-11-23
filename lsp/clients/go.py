@@ -8,6 +8,9 @@ from lsp_client.clients.gopls import GoplsClient
 class GoClient(LSPClient):
     """LSP adapter for go using goplsclient."""
 
+    # Checked on PATH before starting (see LSPManager.start_client).
+    SERVER_PROGRAM = "gopls"
+
     def __init__(self, workspace_path: str | Path):
         super().__init__(
             workspace_path=workspace_path,

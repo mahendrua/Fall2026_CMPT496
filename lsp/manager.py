@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -39,6 +40,39 @@ SHUTDOWN_REQUEST_TIMEOUT = 2
 
 NOT_ON_PATH = re.compile(r"Program '([^']+)' not found in PATH")
 
+# lsp-client reads this once, when it is first imported. Without it, a
+# missing server makes lsp-client run `npm install -g`, `go install` or
+# `rustup` on the user's machine.
+AUTO_INSTALL_SETTING = "LSP_CLIENT_DISABLE_AUTO_INSTALLATION"
+
+LSP_CLIENT_MISSING = "lsp-client is not installed (run: pip install -r requirements.txt)"
+
+
+def prepare_lsp_client():
+    """
+    Makes lsp-client safe to use, then imports it. Every path into lsp-client
+    goes through here, before anything imports it.
+
+    - Turns off lsp-client's automatic installation of language servers.
+      Forced on, not defaulted: a run must never install software.
+    - Silences lsp-client's own logger. It logs through loguru, which writes
+      to stderr itself instead of through Python logging, so the backend's
+      log redaction (backend/log_redaction.py) never sees those lines.
+
+    Raises:
+        ImportError: lsp-client is not installed.
+    """
+    os.environ[AUTO_INSTALL_SETTING] = "true"
+
+    import lsp_client  # noqa: F401  (ImportError: not installed)
+
+    try:
+        from loguru import logger as lsp_client_log
+    except ImportError:
+        return
+
+    lsp_client_log.disable("lsp_client")
+
 
 def load_client_classes():
     """
@@ -47,7 +81,12 @@ def load_client_classes():
     They are imported here rather than at the top of the module because each
     one imports lsp-client, which is optional: the backend has to start, and
     this module has to import, without it.
+
+    Raises:
+        ImportError: lsp-client is not installed.
     """
+    prepare_lsp_client()
+
     #language-specific client imports go here
     from lsp.clients.c import CClient
     from lsp.clients.csharp import CSharpClient
@@ -242,12 +281,28 @@ class LSPManager:
             return self.clients[language]
 
         try:
-            client = self.create_client(language)
+            client_class = self.get_client_class(language)
+        except ImportError:
+            return self._give_up(language, LSP_CLIENT_MISSING)
         except Exception as error:
             return self._give_up(language, f"could not be set up: {describe_error(error)}")
 
-        if client is None:
+        if client_class is None:
             return None
+
+        # Checked here, before lsp-client sees the language: when the local
+        # server is missing, lsp-client would otherwise fall back to installing
+        # it or to running it in a Docker container.
+        program = getattr(client_class, "SERVER_PROGRAM", None)
+        if program and shutil.which(program) is None:
+            return self._give_up(
+                language, f"its language server ({program}) is not installed or not on PATH"
+            )
+
+        try:
+            client = client_class(self.codebase_path)
+        except Exception as error:
+            return self._give_up(language, f"could not be set up: {describe_error(error)}")
 
         client.set_request_timeout(self.request_timeout)
 

@@ -6,6 +6,10 @@
 Uses one LSPManager session to collect document symbols from supported
 source files. The resulting CodebaseContext can be shared with analysis
 agents so they do not need to initialize their own language servers.
+
+Like lsp/symbols.py, it does nothing unless CHECKPOINT_LSP is on, and the
+whole collection (starting servers and reading every file) has one time
+limit, so a slow or stuck server cannot hold up the step.
 """
 
 import asyncio
@@ -17,6 +21,7 @@ from agent.crawl_config import prune
 from lsp.context import CodebaseContext
 from lsp.language import LSP_LANGUAGES, detect_language
 from lsp.manager import LSPManager
+from lsp.symbols import TOTAL_TIMEOUT, lsp_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -24,20 +29,33 @@ logger = logging.getLogger(__name__)
 async def collect_codebase_context(
     codebase_path: str | Path,
     *,
-    enabled: bool = True,
+    enabled: bool | None = None,
     request_timeout: float | None = None,
+    total_timeout: float = TOTAL_TIMEOUT,
+    manager_factory=None,
 ) -> CodebaseContext:
     """
     Collects document symbols for supported files in a codebase.
 
     Uses one LSPManager session and reuses language clients across files.
     Failed requests are recorded as warnings rather than stopping collection.
+
+    Args:
+        codebase_path: Root folder of the codebase.
+        enabled: Overrides the CHECKPOINT_LSP setting.
+        request_timeout: Seconds a server may take to answer one request.
+        total_timeout: Seconds for the whole collection. When it runs out,
+            the servers are stopped and the files finished so far are kept.
+        manager_factory: Builds the LSPManager. Tests pass fakes.
     """
 
     codebase_path = Path(codebase_path).resolve()
 
     # Create the result container, even when collection cannot run.
     context = CodebaseContext(codebase_path=codebase_path)
+
+    if enabled is None:
+        enabled = lsp_enabled()
 
     if not enabled:
         context.warnings.append("LSP collection is disabled.")
@@ -86,10 +104,19 @@ async def collect_codebase_context(
     if request_timeout is not None:
         manager_kwargs["request_timeout"] = request_timeout
 
+    if manager_factory is None:
+        manager_factory = LSPManager
+
+    # One limit for the whole collection. When it runs out, the work in
+    # progress is cancelled, which exits the manager's context below: every
+    # server started is asked to stop (seconds each, SHUTDOWN_REQUEST_TIMEOUT)
+    # and the files already collected are kept.
+    budget = asyncio.timeout(total_timeout)
+
     try:
         # One manager session keeps each language server alive while its
         # files are processed, then shuts everything down when finished.
-        async with LSPManager(
+        async with budget, manager_factory(
             codebase_path,
             **manager_kwargs,
         ) as manager:
@@ -144,9 +171,20 @@ async def collect_codebase_context(
                         logger.warning(warning, exc_info=True)
 
     except Exception as error:
-        warning = f"LSP collection encountered an error: {error}"
-        context.warnings.append(warning)
-        logger.exception(warning)
+        if budget.expired():
+            # lsp-client may report this as an ExceptionGroup from stopping a
+            # server mid-request rather than as a plain TimeoutError.
+            warning = (
+                f"LSP collection took longer than {total_timeout:g} s, so it "
+                f"stopped there; the {len(context.files)} file(s) it had "
+                "finished are kept."
+            )
+            context.warnings.append(warning)
+            logger.warning(warning)
+        else:
+            warning = f"LSP collection encountered an error: {error}"
+            context.warnings.append(warning)
+            logger.exception(warning)
 
     logger.info(
         "LSP collection completed: %d/%d files collected, %d warnings.",
@@ -161,11 +199,16 @@ async def collect_codebase_context(
 def collect_codebase_context_sync(
     codebase_path: str | Path,
     *,
-    enabled: bool = True,
+    enabled: bool | None = None,
     request_timeout: float | None = None,
+    total_timeout: float = TOTAL_TIMEOUT,
+    manager_factory=None,
 ) -> CodebaseContext:
     """
     Synchronous wrapper for workflows that are not running an event loop.
+
+    asyncio.run() also cancels anything still running when it returns, so a
+    timed-out collection leaves no pending work behind.
     """
 
     try:
@@ -176,6 +219,8 @@ def collect_codebase_context_sync(
                 codebase_path,
                 enabled=enabled,
                 request_timeout=request_timeout,
+                total_timeout=total_timeout,
+                manager_factory=manager_factory,
             )
         )
 
