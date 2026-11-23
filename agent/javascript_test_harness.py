@@ -317,11 +317,18 @@ def _checkpoint_vitest_paths():
     vitest = checkpoint_root / "node_modules" / "vitest" / "vitest.mjs"
 
     if not node:
-        raise RuntimeError("Node.js was not found on PATH.")
+        raise RuntimeError(
+            "Node.js was not found on PATH. JavaScript tests need Node.js "
+            "installed and on PATH."
+        )
 
     if not vitest.is_file():
+        # Vitest is one of Checkpoint's development dependencies
+        # (package.json), so it is present only after `npm install`.
         raise RuntimeError(
-            f"Checkpoint's Vitest installation was not found: {vitest}"
+            f"Checkpoint's Vitest installation was not found: {vitest}. "
+            "JavaScript tests need Checkpoint's development dependencies: "
+            "run `npm install` in the Checkpoint folder."
         )
 
     return node, vitest

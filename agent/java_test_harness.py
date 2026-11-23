@@ -15,6 +15,7 @@ import asyncio
 import json
 
 from datetime import datetime, timezone
+from agent.build_tools import BuildToolNotFound, find_build_command, start_failure_message
 from agent.crawl_config import mark_generated
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
@@ -188,17 +189,10 @@ def detect_java_project(codebase_path: str | Path) -> JavaProject:
         )
 
     if has_maven:
-        wrapper = root / "mvnw"
-
-        if wrapper.is_file():
-            command = str(wrapper)
-        else:
-            command = shutil.which("mvn")
-
-        if not command:
-            raise JavaProjectError(
-                "Maven project detected, but neither mvnw nor Maven is available."
-            )
+        try:
+            command = find_build_command(root, "mvnw")
+        except BuildToolNotFound as error:
+            raise JavaProjectError(str(error)) from error
 
         return JavaProject(
             root=root,
@@ -208,17 +202,10 @@ def detect_java_project(codebase_path: str | Path) -> JavaProject:
         )
 
     if has_gradle and gradle_file is not None:
-        wrapper = root / "gradlew"
-
-        if wrapper.is_file():
-            command = str(wrapper)
-        else:
-            command = shutil.which("gradle")
-
-        if not command:
-            raise JavaProjectError(
-                "Gradle project detected, but neither gradlew nor Gradle is available."
-            )
+        try:
+            command = find_build_command(root, "gradlew")
+        except BuildToolNotFound as error:
+            raise JavaProjectError(str(error)) from error
 
         return JavaProject(
             root=root,
@@ -757,6 +744,11 @@ def _run_maven_goal(
         raise JavaProjectError(
             "The configured Maven executable could not be found."
         ) from exc
+    except OSError as exc:
+        # e.g. a Unix-only wrapper on Windows, or one without execute permission.
+        raise JavaProjectError(
+            start_failure_message("Maven", command[0], exc)
+        ) from exc
 
 
 def compile_maven_tests(
@@ -990,6 +982,11 @@ def _run_gradle_task(
     except FileNotFoundError as exc:
         raise JavaProjectError(
             "The configured Gradle executable could not be found."
+        ) from exc
+    except OSError as exc:
+        # e.g. a Unix-only wrapper on Windows, or one without execute permission.
+        raise JavaProjectError(
+            start_failure_message("Gradle", command[0], exc)
         ) from exc
 
 

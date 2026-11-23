@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from agent.build_tools import BuildToolNotFound, find_build_command, start_failure_message
 from agent.crawl_config import mark_generated
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
@@ -192,24 +193,18 @@ def detect_kotlin_project(codebase_path: str | Path) -> KotlinProject:
         )
 
     if maven_file.is_file():
-        wrapper = root / "mvnw"
-        command = str(wrapper) if wrapper.is_file() else shutil.which("mvn")
-
-        if not command:
-            raise KotlinProjectError(
-                "Maven project detected, but neither mvnw nor Maven is available."
-            )
+        try:
+            command = find_build_command(root, "mvnw")
+        except BuildToolNotFound as error:
+            raise KotlinProjectError(str(error)) from error
 
         return KotlinProject(root, "maven", command, maven_file)
 
     if gradle_file is not None:
-        wrapper = root / "gradlew"
-        command = str(wrapper) if wrapper.is_file() else shutil.which("gradle")
-
-        if not command:
-            raise KotlinProjectError(
-                "Gradle project detected, but neither gradlew nor Gradle is available."
-            )
+        try:
+            command = find_build_command(root, "gradlew")
+        except BuildToolNotFound as error:
+            raise KotlinProjectError(str(error)) from error
 
         return KotlinProject(root, "gradle", command, gradle_file)
 
@@ -738,6 +733,9 @@ def _run_maven_goal(
         ) from exc
     except FileNotFoundError as exc:
         raise KotlinProjectError("The configured Maven executable could not be found.") from exc
+    except OSError as exc:
+        # e.g. a Unix-only wrapper on Windows, or one without execute permission.
+        raise KotlinProjectError(start_failure_message("Maven", command[0], exc)) from exc
 
 
 def compile_maven_tests(project, pom_path, generated_test_dir, test_prefix,
@@ -901,6 +899,9 @@ def _run_gradle_task(
         ) from exc
     except FileNotFoundError as exc:
         raise KotlinProjectError("The configured Gradle executable could not be found.") from exc
+    except OSError as exc:
+        # e.g. a Unix-only wrapper on Windows, or one without execute permission.
+        raise KotlinProjectError(start_failure_message("Gradle", command[0], exc)) from exc
 
 
 def compile_gradle_tests(project, workspace_dir, generated_test_dir, test_prefix,
@@ -1162,6 +1163,8 @@ def _run_plain_gradle(
         raise KotlinProjectError(
             f"Plain Kotlin Gradle task '{task}' exceeded {timeout} seconds."
         ) from exc
+    except OSError as exc:
+        raise KotlinProjectError(start_failure_message("Gradle", gradle, exc)) from exc
 
 
 def compile_plain_tests(project, workspace_dir, timeout=BUILD_TIMEOUT_SECONDS):

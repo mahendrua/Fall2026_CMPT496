@@ -211,7 +211,8 @@ def test_missing_web_search_packages_fall_back_to_codebase_context(agent_for, mo
     out = agent.web_searcher_node(search_state())["workflow_contexts"]["Checkout"]
 
     assert out == CODEBASE_CONTEXT
-    assert "Web search failed" in redacted_logs.text
+    # Found once, before any search queries are written (Step 5, H7).
+    assert "web search is unavailable" in redacted_logs.text
 
 
 def test_workflows_graded_correct_are_not_searched_and_keep_their_context(agent_for):

@@ -25,7 +25,12 @@ from collections import defaultdict
 from backend.progress_logging import progress
 from utils.chroma_utils import collection_name
 from utils.output_redaction import save_json, save_text
-from agent.UT_agent import safe_web_queries
+from agent.UT_agent import (
+    WEB_SEARCH_UNAVAILABLE,
+    report_web_search,
+    safe_web_queries,
+    unavailable_web_search_reason,
+)
 from lsp.context import CodebaseContext
 from lsp.retriever import retrieve_lsp_context
 from agent.testing_language import (
@@ -650,13 +655,23 @@ class ITAgent:
     def web_searcher_node(self, state: ITGraphState) -> ITGraphState:
         progress("Searching the web for additional context...", 55)
         workflow_contexts = dict(state.get("workflow_contexts", {}))
-        query_llm = self.llm.with_structured_output(WebQueries)
         decisions = dict(state.get("corrective_decisions", {}))
+
+        reason = unavailable_web_search_reason(self)
+        if reason:
+            message = WEB_SEARCH_UNAVAILABLE.format(reason=reason)
+            logger.warning(message)
+            progress(message)
+            return {"workflow_contexts": workflow_contexts}
+
+        query_llm = self.llm.with_structured_output(WebQueries)
+        searched = added = 0
 
         for workflow in state.get("workflow_groups", []):
             key = workflow.workflow_name
             if decisions[key].decision == "correct":
                 continue
+            searched += 1
             context = workflow_contexts.get(key, {"code_context": [], "summary_context": []})
             try:
                 rules_text = "\n".join(f"- {r.rule}" for r in workflow.rules)
@@ -701,10 +716,12 @@ class ITAgent:
                 # the project's own code is never on the web, so dropping it
                 # leaves the model nothing real to test against.
                 workflow_contexts[key] = {**context, "web_context": web_chunks}
+                added += 1
             except Exception as e:
                 logger.warning(f"Web context failed for workflow {key}: {e}")
                 workflow_contexts[key] = context   # fall back to codebase context only
 
+        report_web_search("workflow", added, searched)
         return {"workflow_contexts": workflow_contexts}
     
 

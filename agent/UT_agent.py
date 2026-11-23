@@ -130,6 +130,40 @@ def safe_web_queries(queries) -> list[str]:
     return safe[:MAX_WEB_QUERIES]
 
 
+WEB_SEARCH_UNAVAILABLE = (
+    "Warning: web search is unavailable ({reason}), so Corrective RAG continued with the "
+    "codebase context only. To enable it, run: pip install -r requirements.txt"
+)
+
+
+def unavailable_web_search_reason(agent) -> str | None:
+    """
+    @brief Why the agent's web search tool cannot be used, or None when it can.
+    @details Builds the tool, which imports langchain-community and ddgs, so a
+    missing package is found once, before any search queries are written,
+    instead of once per query after paying for them.
+    """
+    try:
+        agent.web_search
+    except ImportError as error:
+        # Name the package to install, not the submodule that failed to import.
+        module = (error.name or "").split(".")[0]
+        package = {"langchain_community": "langchain-community"}.get(module, module or "a web search package")
+        return f"{package} is not installed"
+    except Exception as error:
+        return f"the search tool could not be set up: {type(error).__name__}"
+    return None
+
+
+def report_web_search(kind: str, added: int, searched: int) -> None:
+    """@brief Says on the progress screen what web search actually added."""
+    if searched:
+        progress(
+            f"Web search added results for {added} of {searched} {kind}(s); "
+            "the rest kept their codebase context only."
+        )
+
+
 def route_after_correction(state: UTGraphState) -> str:
     decisions = state.get("corrective_decisions", {})
     if any(d.decision != "correct" for d in decisions.values()):
@@ -504,13 +538,23 @@ class UTAgent:
     def web_searcher_node(self, state: UTGraphState) -> UTGraphState:
         progress("Searching the web for additional context...", 55)
         rule_contexts = dict(state.get("rule_contexts", {}))
-        query_llm = self.llm.with_structured_output(WebQueries)
         decisions = dict(state.get("corrective_decisions", {}))
+
+        reason = unavailable_web_search_reason(self)
+        if reason:
+            message = WEB_SEARCH_UNAVAILABLE.format(reason=reason)
+            logger.warning(message)
+            progress(message)
+            return {"rule_contexts": rule_contexts}
+
+        query_llm = self.llm.with_structured_output(WebQueries)
+        searched = added = 0
 
         for rule in state.get("validated_rules", []):
             key = str(rule.id)
             if decisions[key].decision == "correct":
                 continue
+            searched += 1
             context = rule_contexts.get(key, {"code_context": [], "summary_context": []})
             reasoning = decisions[key].reasoning
             try:
@@ -554,10 +598,12 @@ class UTAgent:
                 # the project's own code is never on the web, so dropping it
                 # leaves the model nothing real to test against.
                 rule_contexts[key] = {**context, "web_context": web_chunks}
+                added += 1
             except Exception as e:
                 logger.warning(f"Web context failed for rule {rule.id}: {e}")
                 rule_contexts[key] = context   # fall back to codebase context only
 
+        report_web_search("rule", added, searched)
         return {"rule_contexts": rule_contexts}
 
     def test_generator_node(self, state: UTGraphState) -> UTGraphState:
