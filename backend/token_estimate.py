@@ -34,7 +34,7 @@ import tiktoken
 # Imported, not copied: the estimate has to use exactly the rules the
 # crawlers use or it quietly predicts the wrong thing.
 
-from agent.crawl_config import ACCEPTABLE_EXTENSIONS, prune  # noqa: E402
+from agent.crawl_config import ACCEPTABLE_EXTENSIONS, is_source_file, prune  # noqa: E402
 
 
 # ---------------------------------------------------------
@@ -147,7 +147,7 @@ def scan_files(codebase: str, apply_exclusions: bool):
 
         for name in filenames:
 
-            if Path(name).suffix.lower() not in ACCEPTABLE_EXTENSIONS:
+            if not is_source_file(name):
                 continue
 
             full = os.path.join(root, name)

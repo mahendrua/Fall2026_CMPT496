@@ -21,7 +21,7 @@ import asyncio
 from pathlib import Path
 from collections import deque
 from backend.progress_logging import progress
-from agent.crawl_config import ACCEPTABLE_EXTENSIONS, prune
+from agent.crawl_config import ACCEPTABLE_EXTENSIONS, is_source_file, prune
 from utils.output_redaction import save_json
 from lsp.context import CodebaseContext, FileContext
 from lsp.formatter import format_file_context, format_lsp_symbol
@@ -171,8 +171,7 @@ class FileSummaryAgent:
             prune(root, dirs)
             filenames.sort()
             for f in filenames:
-                file_ext = Path(f).suffix.lower()
-                if file_ext in ACCEPTABLE_EXTENSIONS:
+                if is_source_file(f):
                     # add file to queue
                     files.append(os.path.join(root, f))
 

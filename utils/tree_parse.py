@@ -11,7 +11,7 @@ from pathlib import Path
 from dataclasses import dataclass
 import os
 import sys
-from agent.crawl_config import prune
+from agent.crawl_config import BUILD_SCRIPT_SUFFIXES, prune
 
 # Consecutive Python module-level statements are packed until either bound
 # is exceeded, then a new module_body chunk starts at the next statement.
@@ -26,6 +26,67 @@ _PYTHON_MODULE_SKIP_TYPES = frozenset({
     "class_definition",
     "decorated_definition",
 })
+
+# C functions, including ones returning a pointer (`char *dup(...)`) or a
+# pointer to a pointer: their function_declarator sits inside one or two
+# pointer_declarators.
+C_FUNCTION_QUERY = """
+    (function_definition
+        declarator: (function_declarator declarator: (identifier) @name)) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (function_declarator declarator: (identifier) @name))) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (pointer_declarator
+                declarator: (function_declarator declarator: (identifier) @name)))) @chunk
+"""
+
+# TypeScript/TSX functions, methods, and functions assigned to a variable
+# (`const total = (items) => ...`, `const f = function () {...}`).
+TS_FUNCTION_QUERY = """
+    (function_declaration name: (identifier) @name) @chunk
+    (method_definition name: (property_identifier) @name) @chunk
+    (variable_declarator
+        name: (identifier) @name
+        value: [(arrow_function) (function_expression)]) @chunk
+"""
+
+# C++ functions and methods: free functions, in-class methods
+# (field_identifier), out-of-class definitions (`Order::price`), destructors
+# and operators, also when they return a pointer or a reference.
+_CPP_NAME = "[(identifier) (field_identifier) (qualified_identifier) (destructor_name) (operator_name)] @name"
+CPP_FUNCTION_QUERY = f"""
+    (function_definition
+        declarator: (function_declarator declarator: {_CPP_NAME})) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (function_declarator declarator: {_CPP_NAME}))) @chunk
+    (function_definition
+        declarator: (reference_declarator
+            (function_declarator declarator: {_CPP_NAME}))) @chunk
+"""
+
+_CPP = {
+    "name": "cpp",
+    "query": CPP_FUNCTION_QUERY,
+    "container_type": ("class_specifier", "struct_specifier"),
+    "property_type": None,
+    "import_query": "(preproc_include) @import",
+    "namespace_query": "(namespace_definition name: (_) @ns)",
+}
+
+# Kotlin functions; the name is the function's simple_identifier.
+_KOTLIN = {
+    "name": "kotlin",
+    "query": """
+        (function_declaration (simple_identifier) @name) @chunk
+    """,
+    "container_type": ("class_declaration", "object_declaration"),
+    "property_type": None,
+    "import_query": "(import_header) @import",
+    "namespace_query": "(package_header) @ns",
+}
 
 # Create language dictionary to associate file extensions with tree-sitter
 # language packs and desired S-expression queries for chunk extraction.
@@ -55,13 +116,7 @@ LANGUAGE_DICT = {
     # ---------------------------------------------------------
     ".c": {
         "name": "c",
-        "query": """
-            (function_definition
-                declarator: (function_declarator
-                    declarator: (identifier) @name
-                )
-            ) @chunk
-        """,
+        "query": C_FUNCTION_QUERY,
         "container_type": "struct_specifier",
         "property_type": None,
         "import_query": "(preproc_include) @import",
@@ -70,13 +125,7 @@ LANGUAGE_DICT = {
 
     ".h": {
         "name": "c",
-        "query": """
-            (function_definition
-                declarator: (function_declarator
-                    declarator: (identifier) @name
-                )
-            ) @chunk
-        """,
+        "query": C_FUNCTION_QUERY,
         "container_type": "struct_specifier",
         "property_type": None,
         "import_query": "(preproc_include) @import",
@@ -104,10 +153,7 @@ LANGUAGE_DICT = {
     # ---------------------------------------------------------
     ".ts": {
         "name": "typescript",
-        "query": """
-            (function_declaration name: (identifier) @name) @chunk
-            (method_definition name: (property_identifier) @name) @chunk
-        """,
+        "query": TS_FUNCTION_QUERY,
         "container_type": "class_declaration",
         "property_type": None,
         "import_query": "(import_statement) @import",
@@ -119,10 +165,7 @@ LANGUAGE_DICT = {
     # ---------------------------------------------------------
     ".tsx": {
         "name": "tsx",
-        "query": """
-            (function_declaration name: (identifier) @name) @chunk
-            (method_definition name: (property_identifier) @name) @chunk
-        """,
+        "query": TS_FUNCTION_QUERY,
         "container_type": "class_declaration",
         "property_type": None,
         "import_query": "(import_statement) @import",
@@ -188,7 +231,20 @@ LANGUAGE_DICT = {
         "property_type": None,
         "import_query": "(import_declaration) @import",
         "namespace_query": "(package_declaration) @ns"
-    }
+    },
+
+    # ---------------------------------------------------------
+    # C++ (indexing only: .h stays C, see testing_language for headers)
+    # ---------------------------------------------------------
+    ".cpp": _CPP,
+    ".cc": _CPP,
+    ".hpp": _CPP,
+
+    # ---------------------------------------------------------
+    # Kotlin (.kts scripts too; Gradle build scripts are skipped)
+    # ---------------------------------------------------------
+    ".kt": _KOTLIN,
+    ".kts": _KOTLIN,
 }
 
 
@@ -285,7 +341,10 @@ def parse_dir(dirpath: str) -> list[CodeBundle]:
     for root, dirs, filenames in os.walk(pathway):
         prune(root, dirs)
         for name in filenames:
-            found.append(Path(root) / name)
+            # Gradle build scripts (build.gradle.kts) share Kotlin's .kts
+            # extension but configure the build, so they are not indexed.
+            if not name.lower().endswith(BUILD_SCRIPT_SUFFIXES):
+                found.append(Path(root) / name)
 
     # Parse all files
     extensions = LANGUAGE_DICT.keys()
@@ -584,7 +643,9 @@ def get_container_name(node: Node, container_type: str) -> str:
     current = node.parent
     
     while current:
-        if container_type is not None and current.type == container_type:
+        if container_type is not None and current.type in (
+            (container_type,) if isinstance(container_type, str) else container_type
+        ):
             # Look for the naming child (usually 'identifier' or 'property_identifier')
             for child in current.children:
                 if "identifier" in child.type:

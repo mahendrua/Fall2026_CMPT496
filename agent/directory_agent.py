@@ -18,7 +18,7 @@ from utils.chroma_utils import collection_name
 from utils.output_redaction import save_json
 
 from lsp.context import CodebaseContext
-from lsp.formatter import format_file_context
+from lsp.formatter import format_directory_context
 
 # A summary the judge rejects is rewritten at most this many times.
 MAX_REFINEMENTS = 2
@@ -1554,31 +1554,13 @@ Show how the parts connect and the overall shape of the system, not just what ea
 
         try:
             rel_dir = Path(os.path.relpath(current_dir, root_directory)).as_posix()
-        except ValueError:
+        except (ValueError, TypeError):
             rel_dir = Path(current_dir).as_posix()
 
-        formatted_files = []
-
-        for file_path, file_context in lsp_context.files.items():
-            
-            normalized_path = Path(file_path).as_posix()
-            parent_dir = Path(normalized_path).parent.as_posix()
-
-            # include files belonging to the current directory or its subdirectories
-            if rel_dir == "." or parent_dir == rel_dir or parent_dir.startswith(rel_dir + "/"):
-                
-                formatted_context = format_file_context(file_context)
-
-                if formatted_context:
-                    formatted_files.append(
-                        f"FILE: {normalized_path}\n"
-                        f"{formatted_context}"
-                    )
-
-        if not formatted_files:
-                return "No LSP context available for this directory."
-
-        return "\n\n".join(formatted_files)
+        # Bounded (H6): the directory's own files first, then subdirectories,
+        # shallowest first, within DIRECTORY_LSP_BUDGET; files that do not fit
+        # are listed by name. See lsp/formatter.py.
+        return format_directory_context(getattr(lsp_context, "files", None) or {}, rel_dir)
 
 if __name__ == "__main__":
     """

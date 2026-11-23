@@ -21,6 +21,10 @@ ACCEPTABLE_EXTENSIONS = {
     ".c",
     ".h",
     ".cpp",
+    ".cc",
+    ".hpp",
+    ".kt",
+    ".kts",
     ".py",
     ".js",
     ".ts",
@@ -34,6 +38,19 @@ ACCEPTABLE_EXTENSIONS = {
     ".html",
     ".css",
 }
+
+# Build scripts that share a source extension (.kts) but configure the build
+# rather than implement the product: build.gradle.kts, settings.gradle.kts.
+BUILD_SCRIPT_SUFFIXES = (".gradle.kts",)
+
+
+def is_source_file(name) -> bool:
+    """True when a file is one the pipeline summarises and indexes."""
+    name = os.path.basename(str(name)).lower()
+    if name.endswith(BUILD_SCRIPT_SUFFIXES):
+        return False
+    return os.path.splitext(name)[1] in ACCEPTABLE_EXTENSIONS
+
 
 # Folders that hold generated, vendored or tooling files rather than code a
 # person wrote. May need extending as more target languages are supported.
