@@ -78,15 +78,8 @@ class CorrectorOutput(BaseModel):
 class WebQueries(BaseModel):
     queries: list[str] = Field(description="1-3 concise web search queries.")
 
-class AdaptorOutput(BaseModel):
-    """
-    @brief Represents adaptor_node output that's one of three decisions
-    """
-    model_config = ConfigDict(extra="forbid")
-    decision: Literal["simple", "moderate", "complex"] = Field(
-        ...,
-        description = "Decision based on the complexity of the query")
-    reasoning: str = Field(..., description = "LLM reasoning behind the decision")
+# Adaptive RAG decisions are shared with the unit test agent.
+from agent.structured_output.UT_output import AdaptiveDecision, AdaptiveDecisions  # noqa: E402,F401
 
 class MultiRetrievalOutput(BaseModel):
     """

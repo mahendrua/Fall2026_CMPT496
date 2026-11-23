@@ -6,7 +6,7 @@ structured state passed between nodes in the LangGraph execution graph.
 """
 
 from typing import TypedDict, Annotated, Any
-from agent.structured_output.UT_output import ValidatedRule, UnitTest, CorrectorOutput, AdaptorOutput
+from agent.structured_output.UT_output import ValidatedRule, UnitTest, CorrectorOutput, AdaptiveDecision
 from operator import add
 from lsp.context import CodebaseContext
 
@@ -71,7 +71,8 @@ class UTGraphState(TypedDict):
     rule_contexts: dict[int, dict]
     test_imports: set
     rag_pipeline: str
-    adaptive_decision: AdaptorOutput
+    # Adaptive RAG: one decision per rule, keyed by str(rule.id).
+    adaptive_decisions: dict[str, AdaptiveDecision]
     test_path: str
     corrective_decisions: dict[str, CorrectorOutput]
     codebase_k: int
