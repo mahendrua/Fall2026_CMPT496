@@ -121,7 +121,12 @@ def source_files(root):
 # File summaries and file-level business rules
 # ---------------------------------------------------------------------------
 
-def test_file_summaries_and_their_rules_are_saved_clean(codebase):
+def test_file_summaries_and_their_rules_are_saved_clean(codebase, monkeypatch):
+    # This checks that model-written PlantUML is saved as written (redacted
+    # only), so the model must be the one writing it: with PARSER_STRUCTURE
+    # on (the default), Checkpoint draws the diagrams instead
+    # (token_phase3_parser_structure_test.py covers that path).
+    monkeypatch.setenv("CHECKPOINT_OPT_PARSER_STRUCTURE", "off")
     root, app = codebase
     before = source_files(root)
     model = echoing_model()

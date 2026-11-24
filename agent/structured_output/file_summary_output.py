@@ -150,3 +150,39 @@ class FileSummaryOutput(BaseModel):
     external_relationships: list[RelationshipSummary] = Field(default_factory=list,description="Relationships from types in this file to types defined outside the file.")
     relationship_plantuml: str = Field(default="", description="Standalone PlantUML diagram showing all in-file types and their relationships.")
     business_rules: list[BusinessRule] = Field(default_factory=list, description="Business rules evidenced by code in this file.")
+
+# ---------------------------------------------------------------------------
+# What the model is asked for when Checkpoint draws the UML itself
+# (token optimization PARSER_STRUCTURE; agent/uml_from_summary.py)
+# ---------------------------------------------------------------------------
+
+from pydantic import create_model  # noqa: E402
+
+# Same names as the full models: the provider sees the same tool and type names.
+TypeSummaryDraft = create_model(
+    "TypeSummary",
+    # A stray plantuml from the model is ignored, not an error: Checkpoint redraws it.
+    __config__=ConfigDict(extra="ignore"),
+    __doc__="A type as the model describes it; its PlantUML is drawn by Checkpoint.",
+    **{name: (field.annotation, field) for name, field in TypeSummary.model_fields.items() if name != "plantuml"},
+)
+
+FileSummaryDraft = create_model(
+    "FileSummaryOutput",
+    __config__=ConfigDict(extra="ignore"),
+    __doc__="A file summary as the model writes it; Checkpoint adds the PlantUML diagrams.",
+    **{
+        name: ((list[TypeSummaryDraft], field) if name == "types" else (field.annotation, field))
+        for name, field in FileSummaryOutput.model_fields.items()
+        if name != "relationship_plantuml"
+    },
+)
+
+
+def summary_from_draft(draft) -> "FileSummaryOutput":
+    """A full FileSummaryOutput from the model's draft; diagrams are filled in afterwards."""
+    data = draft.model_dump()
+    for type_data in data.get("types", []):
+        type_data["plantuml"] = ""
+    data["relationship_plantuml"] = ""
+    return FileSummaryOutput.model_validate(data)

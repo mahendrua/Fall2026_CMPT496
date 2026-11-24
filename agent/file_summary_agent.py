@@ -8,7 +8,9 @@ logger = logging.getLogger(__name__)
 
 from agent.states.file_summary_agent_state import FileGraphState
 from langgraph.graph import StateGraph, START, END
-from agent.structured_output.file_summary_output import FileSummaryOutput
+from agent import llm_controls
+from agent.structured_output.file_summary_output import FileSummaryDraft, FileSummaryOutput, summary_from_draft
+from agent.uml_from_summary import fill_plantuml
 from agent.file_summary_grounding import (
     filter_business_rules_against_source,
     validate_file_summary_against_source,
@@ -65,7 +67,12 @@ class FileSummaryAgent:
             self.llm = llm
         else:
             self.llm = make_llm()
-        self.structured_llm = self.llm.with_structured_output(FileSummaryOutput)
+        # With PARSER_STRUCTURE on, the model writes the structured fields and
+        # Checkpoint draws the PlantUML from them (agent/uml_from_summary.py).
+        self.draw_uml = llm_controls.enabled("PARSER_STRUCTURE")
+        self.structured_llm = self.llm.with_structured_output(
+            FileSummaryDraft if self.draw_uml else FileSummaryOutput
+        )
         self.graph = self.build_graph()
 
 
@@ -213,7 +220,7 @@ class FileSummaryAgent:
                     )
 
                     return await _summarize_one(
-                        self.structured_llm, fp, file_context=file_context,
+                        self.structured_llm, fp, file_context=file_context, draw_uml=self.draw_uml,
                         lsp_root=getattr(lsp_context, "codebase_path", None),
                     )
             return await asyncio.gather(*(guarded(fp) for fp in batch))
@@ -334,8 +341,24 @@ def _empty_file_summary(file_path: str) -> FileSummaryOutput:
     )
 
 
-async def _summarize_one(structured_llm, file_path: str, file_context: FileContext | None = None, lsp_root=None):
+# The model's PlantUML instructions (used only when it writes the diagrams).
+PLANTUML_RULES = '### PlantUML rules\n\nFor each type, the PlantUML must match the structured fields exactly.\n\nVisibility mapping:\n- `public` and equivalent unrestricted public access: `+`\n- `private`: `-`\n- `protected`: `#`\n- Language-specific visibility that does not directly map to UML should be preserved in the structured output. Use the closest appropriate UML visibility symbol in the diagram without misrepresenting the original access semantics.\n- When visibility is None or cannot be meaningfully classified, do not invent a visibility modifier.\n- If a language-specific visibility modifier cannot be represented accurately using UML visibility symbols, omit the UML visibility symbol rather than inventing an equivalent.\n\nFields:\n- `+name : Type`\n\nMethods:\n- `+method(in x : Type) : ReturnType`\n\nConstructors:\n- Do not include a return type.\n\nStatic members:\n- Place `{static}` before the visibility symbol.\n- Correct: `{static} +Name : Type`\n- Incorrect: `+{static} Name : Type`\n\nRelationships, written source first:\n- Inheritance: `Child --|> Parent`\n- Interface implementation: `Class ..|> Interface`\n- Composition: `Whole *-- Part`\n- Aggregation: `Whole o-- Part`\n- Association: `Source --> Target`\n- Dependency: `Source ..> Target`\n\n### File-level relationship diagram\nGenerate `relationship_plantuml` as a standalone diagram with `@startuml`/`@enduml`.\n- Declare all in-file types\n- Include only `relationships` (not external)\n- If no relationships exist, still declare the types\n\n'
+PLANTUML_SOURCE_LINE = '- Structured data is the source of truth. Generate PlantUML from the structured fields, not the other way around.\n'
+
+# When Checkpoint draws the diagrams from the structured fields
+# (agent/uml_from_summary.py), the model is told not to write any.
+PLANTUML_BY_CHECKPOINT = (
+    "### Diagrams\n"
+    "Do not write PlantUML. Checkpoint draws the type and relationship diagrams from the structured "
+    "fields, so make those fields complete and exact.\n\n"
+)
+
+
+async def _summarize_one(structured_llm, file_path: str, file_context: FileContext | None = None, lsp_root=None,
+                         draw_uml: bool = False):
     progress(f'Summarizing: {file_path}')
+    plantuml_rules = PLANTUML_BY_CHECKPOINT if draw_uml else PLANTUML_RULES
+    plantuml_source_line = "" if draw_uml else PLANTUML_SOURCE_LINE
     try:
         contents = Path(file_path).read_text(encoding="utf-8", errors="replace")
         lsp_context_str = format_file_context(file_context, root=lsp_root)
@@ -426,47 +449,7 @@ Relationship filtering:
 - Prefer relationships to named application/project types.
 - Do not create relationships (other than inheritance) to generic containers, primitives, framework or library utilities, exceptions, or enum types.
 
-### PlantUML rules
-
-For each type, the PlantUML must match the structured fields exactly.
-
-Visibility mapping:
-- `public` and equivalent unrestricted public access: `+`
-- `private`: `-`
-- `protected`: `#`
-- Language-specific visibility that does not directly map to UML should be preserved in the structured output. Use the closest appropriate UML visibility symbol in the diagram without misrepresenting the original access semantics.
-- When visibility is None or cannot be meaningfully classified, do not invent a visibility modifier.
-- If a language-specific visibility modifier cannot be represented accurately using UML visibility symbols, omit the UML visibility symbol rather than inventing an equivalent.
-
-Fields:
-- `+name : Type`
-
-Methods:
-- `+method(in x : Type) : ReturnType`
-
-Constructors:
-- Do not include a return type.
-
-Static members:
-- Place `{{static}}` before the visibility symbol.
-- Correct: `{{static}} +Name : Type`
-- Incorrect: `+{{static}} Name : Type`
-
-Relationships, written source first:
-- Inheritance: `Child --|> Parent`
-- Interface implementation: `Class ..|> Interface`
-- Composition: `Whole *-- Part`
-- Aggregation: `Whole o-- Part`
-- Association: `Source --> Target`
-- Dependency: `Source ..> Target`
-
-### File-level relationship diagram
-Generate `relationship_plantuml` as a standalone diagram with `@startuml`/`@enduml`.
-- Declare all in-file types
-- Include only `relationships` (not external)
-- If no relationships exist, still declare the types
-
-### Business rule extraction
+{plantuml_rules}### Business rule extraction
 Extract business rules that are **directly evidenced** by code in this file.
 
 A business rule is a constraint, policy, threshold, validation, access control check, or behavioral requirement **that governs how the software product behaves for its users or within its problem domain**.
@@ -559,8 +542,7 @@ These describe CI/CD pipeline behavior and deployment policies, not product doma
 - Only include information supported by the code
 - Do not invent members, relationships, or business rules
 - Keep items in source order when possible
-- Structured data is the source of truth. Generate PlantUML from the structured fields, not the other way around.
-
+{plantuml_source_line}
 File path:
 {file_path}
 
@@ -570,10 +552,15 @@ Code:
             )
         ]
         out = await structured_llm.ainvoke(messages)
+        if isinstance(out, FileSummaryDraft):
+            out = summary_from_draft(out)
         if isinstance(out, FileSummaryOutput):
             out.path = file_path
             out = validate_file_summary_against_source(out, file_path, contents)
             out = filter_business_rules_against_source(out, file_path, contents)
+            if draw_uml:
+                # After grounding, so the diagrams show only what is declared.
+                out = fill_plantuml(out)
 
             for rule in out.business_rules:
                 rule.source_file = file_path
