@@ -86,6 +86,26 @@ def _resolved(text: str) -> str:
     return text
 
 
+# Absolute paths written inside free text, such as an LSP symbol's detail
+# ("from C:\Users\me\shop\cart.py", "/home/me/shop/cart.py").
+_PATH_IN_TEXT = re.compile(
+    r"file:///?[^\s\"'<>|]+"                                   # file:// URI
+    r"|(?<![\w])[A-Za-z]:[\\/][^\s\"'<>|,;()]*"                # C:\x or C:/x
+    r"|\\\\[^\s\"'<>|,;()]+"                                   # \\server\share
+    r"|(?<![\w.~:/])/(?:[^\s/\"'<>|,;():]+/)+[^\s\"'<>|,;():]*"  # /a/b/...
+)
+
+
+def scrub_paths(text, root=None) -> str:
+    """
+    `text` with every absolute path in it made prompt-safe: relative to the
+    project when inside it, `<outside project>/name` otherwise.
+    """
+    if not text:
+        return text
+    return _PATH_IN_TEXT.sub(lambda match: prompt_path(match.group(0), root), str(text))
+
+
 def prompt_path(value, root=None) -> str:
     """
     A path from LSP context, as it may appear in an AI prompt.

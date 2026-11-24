@@ -133,7 +133,8 @@ def test_paths_with_spaces_are_passed_as_single_arguments_without_a_shell(tmp_pa
         seen["args"], seen["kwargs"] = args, kwargs
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(java.subprocess, "run", fake_run)
+    # Builds run through the shared runner (agent/harness_common.py, M10).
+    monkeypatch.setattr(java, "run_owned_tool", fake_run)
     java._run_gradle_task(
         java.JavaProject(root, "gradle", command, root / "build.gradle"),
         workspace, generated, "UT", "test", timeout=5,
@@ -405,13 +406,16 @@ def test_langchain_core_pin_is_the_1x_line_langchain_community_0_4_needs():
     assert declared_requirements()["langchain-core"].startswith("1.")
 
 
-def test_vitest_is_a_declared_and_locked_development_dependency():
+def test_vitest_is_a_declared_and_locked_runtime_dependency():
+    # H7: the packaged app runs generated JavaScript tests, so Vitest is a
+    # runtime dependency (electron-builder leaves devDependencies out).
     manifest = json.loads((REPO / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((REPO / "package-lock.json").read_text(encoding="utf-8"))
 
-    assert "vitest" in manifest["devDependencies"]
-    assert "vitest" not in manifest.get("dependencies", {})
+    assert "vitest" in manifest["dependencies"]
+    assert "vitest" not in manifest.get("devDependencies", {})
     locked = lock["packages"]["node_modules/vitest"]
-    assert locked["dev"] is True and locked["version"]
+    assert "dev" not in locked and locked["version"] and locked["integrity"]
+    assert lock["packages"][""]["dependencies"]["vitest"] == manifest["dependencies"]["vitest"]
     # The app's own test command is unchanged: node --test, not Vitest.
     assert manifest["scripts"]["test"].startswith("node --test")

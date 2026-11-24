@@ -288,10 +288,87 @@ def count_existing_rules(app_dir: Path, codebase_name: str):
 # Main entry point
 # ---------------------------------------------------------
 
-def estimate_pipeline(codebase: str, app_dir: Path = None):
+# ---------------------------------------------------------
+# LSP context and the Adaptive/Corrective pipelines
+# ---------------------------------------------------------
+# Both add input the per-call figures above (measured with Simple RAG and no
+# LSP) do not include. They are added to the upper bound only, as ASSUMPTIONS
+# (not measured): LSP text at its prompt budget (lsp/formatter.py, about four
+# characters per token), and one figure per extra retrieval call.
+
+LSP_CHARS_PER_TOKEN = 4
+RAG_EXTRA_TOKENS_PER_CALL = 3500     # grading / planning call: rule + up to 12,000 chars of context
+ADAPTIVE_RULES_PER_CALL = 25         # agent/adaptive_rag.py MAX_ITEMS_PER_CALL
+
+
+def _rag_extra_calls(rag_pipeline: str, items: int) -> tuple[int, int]:
+    """(fewest, most) extra LLM calls the pipeline adds for `items` rules or workflows."""
+    if rag_pipeline == "adaptive":
+        batches = -(-items // ADAPTIVE_RULES_PER_CALL)
+        return batches, batches + items              # classify; plan complex ones
+    if rag_pipeline == "corrective":
+        return items, items * 2                      # grade each; web queries when wrong
+    return 0, 0
+
+
+def _add_lsp_and_rag(stages, lsp_on: bool, rag_pipeline: str, n_files: int, n_dirs: int) -> None:
+    from lsp.formatter import DIRECTORY_LSP_BUDGET, MAX_FILE_CHARS, RETRIEVED_LSP_BUDGET
+
+    per_call_lsp = {
+        "generate_file_summaries": MAX_FILE_CHARS // LSP_CHARS_PER_TOKEN,
+        "generate_directory_summaries": DIRECTORY_LSP_BUDGET // LSP_CHARS_PER_TOKEN,
+        "validate_business_rules": RETRIEVED_LSP_BUDGET // LSP_CHARS_PER_TOKEN,
+        "generate_unit_tests": RETRIEVED_LSP_BUDGET // LSP_CHARS_PER_TOKEN,
+        "generate_integration_tests": RETRIEVED_LSP_BUDGET // LSP_CHARS_PER_TOKEN,
+    }
+    for stage in stages:
+        name = stage["stage"]
+        if stage["input_tokens"] is None:
+            if lsp_on and name in per_call_lsp:
+                stage["note"] += " LSP context (CHECKPOINT_LSP is on) will add to each call."
+            if rag_pipeline != "simple" and name in ("generate_unit_tests", "generate_integration_tests"):
+                stage["note"] += f" The {rag_pipeline} pipeline adds retrieval calls per rule or workflow."
+            continue
+
+        high_calls = stage.get("calls_max", stage["calls"]) or 0
+        high = stage.get("input_tokens_max", stage["input_tokens"])
+        notes = []
+
+        if lsp_on and name in per_call_lsp:
+            calls = n_dirs if name == "generate_directory_summaries" else high_calls
+            added = calls * per_call_lsp[name]
+            high += added
+            notes.append(f"up to {added:,} tokens of LSP context")
+
+        if rag_pipeline != "simple" and name in ("generate_unit_tests", "generate_integration_tests"):
+            low_extra, high_extra = _rag_extra_calls(rag_pipeline, high_calls)
+            stage["calls"] = (stage["calls"] or 0) + low_extra
+            stage["calls_max"] = high_calls + high_extra
+            stage["input_tokens"] += low_extra * RAG_EXTRA_TOKENS_PER_CALL
+            high += high_extra * RAG_EXTRA_TOKENS_PER_CALL
+            notes.append(f"{low_extra}-{high_extra} extra {rag_pipeline} retrieval call(s)")
+
+        if notes:
+            stage["input_tokens_max"] = high
+            stage["note"] += " Upper bound includes " + " and ".join(notes) + " (assumed, not measured)."
+
+
+def estimate_pipeline(codebase: str, app_dir: Path = None, rag_pipeline: str = "simple", lsp_on: bool | None = None):
     """
     Estimate token usage for a full pipeline run over `codebase`.
+
+    rag_pipeline is the retrieval pipeline the test agents will use. lsp_on
+    defaults to the CHECKPOINT_LSP setting.
     """
+    rag_pipeline = str(rag_pipeline or "simple").strip().lower()
+    if rag_pipeline not in ("simple", "adaptive", "corrective"):
+        rag_pipeline = "simple"
+    if lsp_on is None:
+        try:
+            from lsp.symbols import lsp_enabled
+            lsp_on = lsp_enabled()
+        except Exception:
+            lsp_on = False
 
     # resolve() so that a relative path like "." still yields a real name
     codebase_path = Path(codebase).resolve()
@@ -477,6 +554,8 @@ def estimate_pipeline(codebase: str, app_dir: Path = None):
             "add to this. A second call is made only for an answer that cannot be read."
         ),
     })
+
+    _add_lsp_and_rag(stages, lsp_on, rag_pipeline, n_clean, n_dirs)
 
     # --- totals ------------------------------------------------------------
 

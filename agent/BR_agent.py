@@ -504,6 +504,10 @@ class BRAgent:
 
         structured_llm = self.llm.with_structured_output(ValidatorOutput)
 
+        def short(text, limit=80):
+            text = " ".join(str(text).split())
+            return text if len(text) <= limit else text[: limit - 3] + "..."
+
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
 
@@ -515,7 +519,8 @@ class BRAgent:
                 async with sem:
 
                     progress(
-                        f"Validating rule {rule.id}/{total}: {rule.rule}",
+                        # rule.id is an identifier, not a position in this pass.
+                        f"Validating rule {rule.id} ({total} in this pass): {short(rule.rule)}",
                         75
                     )
                     ctx = rule_contexts.get(str(rule.id), {"code_context": [], "summary_context": [], "lsp_context": []})
@@ -532,7 +537,7 @@ class BRAgent:
 
                     progress(
                         f"Completed validation {completed}/{total} "
-                        f"(Rule {rule.id}): {rule.rule}",
+                        f"(Rule {rule.id}): {short(rule.rule)}",
                         75 + int((completed / total) * 10)
                     )
 
@@ -903,12 +908,11 @@ WHAT IS A BUSINESS RULE:
 A business rule is a constraint, policy, threshold, validation, access control check, or behavioral requirement that governs how the software product behaves for its users or within its problem domain. It is NOT an implementation detail, architectural pattern, or DevOps/infrastructure concern.
 
 HOW TO USE LSP CONTEXT:
-- LSP context provides structural information about the codebase, including document symbols, definitions, and references.
+- LSP context lists each file's document symbols: its types, members and their signatures.
 - Use document symbols to identify relevant classes, methods, and other code structures.
-- Use definitions and references to understand relationships between source files and locate potentially relevant implementations.
 - LSP information is supplementary navigation context. It does NOT independently prove that a business rule is implemented.
 - A rule can only be marked valid when concrete implementation evidence supports it in the retrieved code context.
-- Do not interpret the existence of a symbol, definition, or reference as proof that a business constraint is enforced.
+- Do not interpret the existence of a symbol as proof that a business constraint is enforced.
 - If LSP context is unavailable, ignore this section and make your decision using the available code and summary context.
 
 HOW TO INTERPRET SOURCE CODE:

@@ -7,10 +7,8 @@ Creates isolated pytest files outside the selected student codebase.
 from utils.output_redaction import save_json
 import ast
 import hashlib
-import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +22,7 @@ import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from utils.tree_parse import LANGUAGE_DICT, parse_file
+from agent.harness_common import run_owned_tool
 
 PYTEST_TIMEOUT_SECONDS = 60
 
@@ -844,26 +843,16 @@ def run_tests(
     ]
 
     try:
-        process = subprocess.Popen(
+        # Shared with the other harnesses (agent/harness_common.py): pytest
+        # and everything it starts are stopped on timeout, on Windows too,
+        # where the old copy of this code stopped only pytest itself.
+        result = run_owned_tool(
             command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=_python_environment(codebase_path),
-            start_new_session=(os.name != "nt"),
+            timeout=timeout,
         )
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = result.stdout, result.stderr
     except subprocess.TimeoutExpired:
-        if os.name != "nt" and process.pid:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                process.kill()
-        else:
-            process.kill()
-        process.wait()
         return PythonTestRun(
             project_error=f"pytest exceeded the {timeout}-second timeout.",
         )

@@ -16,8 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from agent.build_tools import BuildToolNotFound, find_build_command, start_failure_message
+from agent.build_tools import BuildToolNotFound, find_build_command, offline_build_args, offline_failure_hint, start_failure_message
 from agent.crawl_config import mark_generated
+from agent.harness_common import run_owned_tool
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
 from backend.progress_logging import progress
@@ -711,6 +712,7 @@ def _run_maven_goal(
 
     command = [
         project.build_command,
+        *_offline_args(project, "maven"),
         "-B",
         "-Dstyle.color=never",
         "-f",
@@ -719,7 +721,7 @@ def _run_maven_goal(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=project.root,
             capture_output=True,
@@ -875,6 +877,7 @@ def _run_gradle_task(
 
     command = [
         project.build_command,
+        *_offline_args(project, "gradle"),
         "--no-daemon",
         "--console=plain",
         "-p",
@@ -885,7 +888,7 @@ def _run_gradle_task(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=project.root,
             capture_output=True,
@@ -1127,6 +1130,20 @@ layout.buildDirectory.set(file({build_dir}))
 
 
 
+def _with_offline_hint(message: str, result) -> str:
+    """The build error, plus what to do when it failed because something was not cached offline."""
+    hint = offline_failure_hint(f"{getattr(result, 'stdout', '')}\n{getattr(result, 'stderr', '')}\n{message}")
+    return f"{message}\n\n{hint}" if hint and hint not in message else message
+
+
+def _offline_args(project, tool: str) -> list[str]:
+    """--offline / -o unless downloads are allowed (agent/build_tools.py)."""
+    try:
+        return offline_build_args(project.build_command, project.root, tool)
+    except BuildToolNotFound as exc:
+        raise KotlinProjectError(str(exc)) from exc
+
+
 def _run_plain_gradle(
     project: KotlinProject,
     workspace_dir: str | Path,
@@ -1144,9 +1161,12 @@ def _run_plain_gradle(
     workspace_dir = Path(workspace_dir).resolve()
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             [
                 gradle,
+                # The generated build applies the Kotlin plugin and JUnit
+                # from the network unless they are cached: offline by default.
+                *offline_build_args(gradle, workspace_dir, "gradle"),
                 "--no-daemon",
                 "--console=plain",
                 "-p",
@@ -1729,7 +1749,7 @@ def check_tests(
             )
 
             if project_errors:
-                run.project_error = "\n".join(project_errors)
+                run.project_error = _with_offline_hint("\n".join(project_errors), compile_result)
                 run.kept = list(live)
                 return run
 
@@ -1740,6 +1760,7 @@ def check_tests(
                         or compile_result.stdout
                         or "Kotlin compilation failed with an unrecognized error."
                     )
+                    run.project_error = _with_offline_hint(run.project_error, compile_result)
                     run.kept = list(live)
                     return run
 

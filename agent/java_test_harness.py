@@ -15,8 +15,10 @@ import asyncio
 import json
 
 from datetime import datetime, timezone
-from agent.build_tools import BuildToolNotFound, find_build_command, start_failure_message
+from agent import dependency_cache
+from agent.build_tools import BuildToolNotFound, find_build_command, offline_build_args, offline_failure_hint, start_failure_message
 from agent.crawl_config import mark_generated
+from agent.harness_common import run_owned_tool
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
 from backend.progress_logging import progress
@@ -720,6 +722,7 @@ def _run_maven_goal(
 
     command = [
         project.build_command,
+        *_offline_args(project, "maven"),
         "-B",
         "-Dstyle.color=never",
         "-f",
@@ -728,7 +731,7 @@ def _run_maven_goal(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=pom_path.parent,
             capture_output=True,
@@ -957,6 +960,7 @@ def _run_gradle_task(
 
     command = [
         project.build_command,
+        *_offline_args(project, "gradle"),
         "--no-daemon",
         "--console=plain",
         "-p",
@@ -967,7 +971,7 @@ def _run_gradle_task(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=project.root,
             capture_output=True,
@@ -1026,86 +1030,35 @@ def execute_gradle_tests(
     )
 
 
-JUNIT_CONSOLE_VERSION = "1.11.4"
+def _with_offline_hint(message: str, result) -> str:
+    """The build error, plus what to do when it failed because something was not cached offline."""
+    hint = offline_failure_hint(f"{getattr(result, 'stdout', '')}\n{getattr(result, 'stderr', '')}\n{message}")
+    return f"{message}\n\n{hint}" if hint and hint not in message else message
 
-JUNIT_CONSOLE_URL = (
-    "https://repo.maven.apache.org/maven2/org/junit/platform/"
-    "junit-platform-console-standalone/"
-    f"{JUNIT_CONSOLE_VERSION}/"
-    f"junit-platform-console-standalone-{JUNIT_CONSOLE_VERSION}.jar"
-)
+
+def _offline_args(project, tool: str) -> list[str]:
+    """--offline / -o unless downloads are allowed (agent/build_tools.py)."""
+    try:
+        return offline_build_args(project.build_command, project.root, tool)
+    except BuildToolNotFound as exc:
+        raise JavaProjectError(str(exc)) from exc
+
+
+JUNIT_CONSOLE_VERSION = dependency_cache.JUNIT_CONSOLE_VERSION
 
 
 def get_junit_console() -> Path:
-    """Download or reuse the standalone JUnit 5 console launcher."""
-    cache_dir = (
-        Path.home()
-        / ".cache"
-        / "checkpoint"
-        / "java"
-    )
+    """
+    Return the standalone JUnit 5 console launcher.
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    jar_path = cache_dir / (
-        f"junit-platform-console-standalone-"
-        f"{JUNIT_CONSOLE_VERSION}.jar"
-    )
-
-    if jar_path.is_file() and jar_path.stat().st_size > 0:
-        return jar_path
-
-    curl = shutil.which("curl")
-
-    if not curl:
-        raise JavaProjectError(
-            "curl is required to download the JUnit console launcher."
-        )
-
-    temporary_path = jar_path.with_suffix(".download")
-
-    command = [
-        curl,
-        "--fail",
-        "--location",
-        "--silent",
-        "--show-error",
-        "--output",
-        str(temporary_path),
-        JUNIT_CONSOLE_URL,
-    ]
-
+    It is taken from CHECKPOINT_JUNIT_CONSOLE_JAR or Checkpoint's cache, and
+    downloaded only when the user allows it; see agent/dependency_cache.py.
+    """
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            raise JavaProjectError(
-                "Could not download the JUnit console launcher: "
-                f"{result.stderr.strip()}"
-            )
-
-        if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
-            raise JavaProjectError(
-                "Downloaded JUnit console launcher is empty."
-            )
-
-        temporary_path.replace(jar_path)
-
-    except subprocess.TimeoutExpired as exc:
-        raise JavaProjectError(
-            "Downloading the JUnit console launcher timed out."
-        ) from exc
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
-    return jar_path
-
+        files = dependency_cache.ensure(dependency_cache.JUNIT_CONSOLE)
+    except dependency_cache.DependencyError as error:
+        raise JavaProjectError(str(error)) from error
+    return files[dependency_cache.JUNIT_CONSOLE_JAR]
 
 
 def compile_plain_tests(
@@ -1205,7 +1158,7 @@ def compile_plain_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             compile_command,
             cwd=project.root,
             capture_output=True,
@@ -1290,7 +1243,7 @@ def execute_plain_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             execution_command,
             cwd=project.root,
             capture_output=True,
@@ -1758,8 +1711,8 @@ Return a corrected version of the test method that compiles.
   assertion merely to make the test compile.
 - If the test cannot be fixed using the available public API, return an
   empty `test_method`.
-- Use LSP context as supplementary structural information about symbols,
-  definitions, references, and relationships between source files.
+- Use LSP context as supplementary structural information about symbols
+  (each file's types, members and signatures).
 - Do not assume a symbol is publicly accessible merely because LSP
   identifies it. Verify accessibility using source-code evidence.
 - Prefer concrete source-code evidence over LSP metadata.
@@ -1969,7 +1922,7 @@ def check_tests(
             )
 
             if project_errors:
-                run.project_error = "\n".join(project_errors)
+                run.project_error = _with_offline_hint("\n".join(project_errors), compile_result)
                 run.kept = list(live)
                 return run
 
@@ -1981,6 +1934,7 @@ def check_tests(
                         or compile_result.stdout
                         or "Java compilation failed with an unrecognized error."
                     )
+                    run.project_error = _with_offline_hint(run.project_error, compile_result)
                     run.kept = list(live)
                     return run
 

@@ -54,6 +54,16 @@ lookup. A server that stops answering is not asked again in that run.
 
 ## Known limits
 
+- Definitions and references (`lsp/relations.py`) are collected for at most
+  6 symbols per file (types first, then public functions and methods), 240
+  requests per run, and only from servers that advertise
+  `definitionProvider` / `referencesProvider`. Only locations inside the
+  project and in other files are kept, at most 40 per file. A server that
+  fails or times out on them keeps its symbols; the request type is turned
+  off for that language for the rest of the run. Not yet tried against real
+  servers.
+- Symbol `detail` text is passed through `lsp.paths.scrub_paths`, so absolute
+  paths a server puts there reach the AI as project-relative paths.
 - Servers don't report `public`/`private`. The list shows the access word
   written in the code, so a C# member declared without one (private by
   default) shows none.

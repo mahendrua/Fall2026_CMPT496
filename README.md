@@ -18,7 +18,7 @@ This is all completed using LangGraph, with an LLM acting as the generator of ou
 - If you are a dev then continue reading to setup the dev environment on your device
 
 ## Notes
-- This tool is currently able to parse codebases written in C# or Javascript for the vector store component. For the unit test component only C# is supported. Other languages are not supported
+- Indexing (file summaries, business rules, retrieval) covers C#, C, C++, Java, Kotlin, Python, JavaScript, TypeScript, Go and Rust. Test generation and execution cover Python (pytest), JavaScript and TypeScript (Vitest), Java and Kotlin (JUnit 5), C (Unity), C++ (GoogleTest) and C# (xUnit). Go and Rust are indexed only: Checkpoint reports clearly that it cannot generate tests for them. File summaries and business rules are checked against the source for invented classes and methods (grounding) for Python, JavaScript and TypeScript, per file and per directory. See INTEGRATION_TEST_CHECKLIST.md for what still needs real-world testing
 - The system defaults to using Gemini 3 Flash, given a valid API key in a .env file. This file is generated automatically
 - The system is mostly set up to support the use of other models. Additional steps required: Either the agents should be instantiated and run manually, by passing in the desired model, or main.py should be modified slightly to do so
 - When running the tool, a filepath to the target codebase is needed. Use absolute paths

@@ -6,24 +6,17 @@ generates unit tests, writes the results to JSON, then builds, repairs and runs 
 """
 import logging
 logger = logging.getLogger(__name__)
-from langgraph.graph import StateGraph, START, END
 import asyncio
 import json
 import os
 import sys
-import json
-import asyncio
-import chromadb
 import time
-from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
-from pathlib import Path
-from collections import defaultdict
 from pathlib import Path
 
 import chromadb
 from backend.progress_logging import progress
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, StateGraph
 from utils.chroma_utils import collection_name
 from utils.output_redaction import sanitize_text, save_json, save_text
 
@@ -53,6 +46,8 @@ from agent.python_test_harness import (
 from agent.javascript_test_harness import (
     check_tests as check_javascript_tests,
     make_cases as make_javascript_cases,
+    test_extension_for as javascript_test_extension,
+    make_fixer as make_javascript_fixer,
     write_results as write_javascript_results,
 )
 
@@ -804,14 +799,22 @@ class UTAgent:
                 ),
             )
 
-        elif state["target_language"] == "javascript":
+        elif state["target_language"] in ("javascript", "typescript"):
+            # TypeScript runs on the same Vitest harness, as .test.ts files.
             cases, rejected = make_javascript_cases(
                 "UT",
                 test_items,
                 body_of=lambda test: test.unit_test,
                 imports_of=lambda test: test.imports,
+                extension=javascript_test_extension(state["target_language"]),
             )
 
+            def context_for(case):
+                ctx = rule_contexts.get(str(case.source.id), {})
+                return "\n\n".join(ctx.get("code_context", []))
+
+            # Same AI repair of uncollectable tests as Java, C, C++, Kotlin
+            # and C#, and as the JavaScript validation step (audit M9).
             test_run = check_javascript_tests(
                 "Unit",
                 "UT",
@@ -820,6 +823,8 @@ class UTAgent:
                 codebase_path,
                 codebase_name,
                 codebase_dir,
+                fix=make_javascript_fixer(self.llm, context_for),
+                loop=self._loop,
             )
 
             write_javascript_results(
@@ -1291,7 +1296,7 @@ async def _generate_single_test(
 - **ACCESSIBLE API ONLY:** Use only types, functions and members that a test in the target language can import and call from outside the code under test, as the FRAMEWORK-SPECIFIC RULES above describe. Do not use anything the test cannot import or access, even if it appears in the context.
 - **NO TEXT EXTRACTION:** The test must contain functioning assertions that exercise the rule logic—do not just repeat the text of the rule in a comment or string.
 - **FORMATTING:** Use standard Unix line breaks (\\n) and canonical indentation to format the generated method code perfectly. Do not use (\\\\n)
-- **LSP CONTEXT:** Use LSP symbols, definitions, and references to understand code structure, locate related implementations, and identify relationships between files.
+- **LSP CONTEXT:** Use the LSP symbols (each file's types, members and signatures) to understand code structure and find the exact names to call.
 - **LSP LIMITATIONS:** LSP context is supplementary navigation information. It does not independently prove that a business rule is implemented. Base test assertions on concrete source code evidence.
 - **SOURCE PRIORITY:** Prefer concrete source code and exact signatures over assumptions derived from summaries or LSP metadata.
 

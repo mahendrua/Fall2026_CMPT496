@@ -25,18 +25,21 @@
     "electron-builder": "^26.15.3",
     "electron-reloader": "^1.2.3",
     "esbuild": "^0.28.2",
-    "vitest": "^5.1.0",
     "yazl": "^3.3.1"
   },
   "dependencies": {
     "@firebase/app": "^0.16.4",
     "@firebase/auth": "^1.13.8",
     "dotenv": "^17.4.2",
+    "vitest": "^5.1.0",
     "yauzl": "^3.4.0"
   },
   "build": {
     "appId": "com.cmpt496.checkpoint",
     "productName": "Checkpoint",
+    "asarUnpack": [
+      "node_modules/**/*"
+    ],
     "win": {
       "target": "nsis",
       "icon": "assets/checkpoint.ico"

@@ -48,8 +48,10 @@ class Definition(BaseModel):
 
     Attributes:
         location (location): The location of the definition in the document.
+        symbol (str): The symbol in the collected file it was asked for.
     """
     location: Location
+    symbol: str | None = None
 
 
 class Reference(BaseModel):
@@ -58,8 +60,10 @@ class Reference(BaseModel):
 
     Attributes:
         location (location): The location of the reference in the document.
+        symbol (str): The symbol in the collected file it refers to.
     """
     location: Location
+    symbol: str | None = None
 
 @dataclass
 class DocumentSymbol:

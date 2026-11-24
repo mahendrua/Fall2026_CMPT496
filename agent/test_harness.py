@@ -737,8 +737,8 @@ Return a corrected version of the test method(s) that compiles.
   make it compile.
 - If the test cannot be fixed with the public API, return an empty
   `test_method`.
-- If it is provided, use LSP context to understand symbol names, definitions, references,
-  and relationships between source files.
+- If it is provided, use LSP context (each file's types, members and signatures) to
+  find exact symbol names.
 - Treat LSP information as supplementary structural information.
 - Do not assume a symbol is publicly accessible merely because LSP
   identifies it. Verify accessibility using source code.

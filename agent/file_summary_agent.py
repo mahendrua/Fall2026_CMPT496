@@ -21,10 +21,10 @@ import asyncio
 from pathlib import Path
 from collections import deque
 from backend.progress_logging import progress
-from agent.crawl_config import ACCEPTABLE_EXTENSIONS, is_source_file, prune
+from agent.crawl_config import is_source_file, prune
 from utils.output_redaction import save_json
 from lsp.context import CodebaseContext, FileContext
-from lsp.formatter import format_file_context, format_lsp_symbol
+from lsp.formatter import format_file_context
 
 BATCH_SIZE = 4
 MAX_CONCURRENCY = 3

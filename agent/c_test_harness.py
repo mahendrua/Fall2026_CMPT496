@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from agent import dependency_cache
 from agent.crawl_config import mark_generated
+from agent.harness_common import run_owned_tool
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
 from backend.progress_logging import progress
@@ -20,11 +22,9 @@ from backend.progress_logging import progress
 
 CBuildSystem = Literal["cmake", "plain"]
 
-UNITY_VERSION = "2.6.1"
-UNITY_BASE_URL = (
-    "https://raw.githubusercontent.com/ThrowTheSwitch/Unity/"
-    f"v{UNITY_VERSION}/src"
-)
+# Unity comes from the user's copy or Checkpoint's cache; it is downloaded
+# only when CHECKPOINT_DOWNLOADS=on (see agent/dependency_cache.py).
+UNITY_VERSION = dependency_cache.UNITY_VERSION
 
 MAX_TEST_CHARS = 20_000
 MAX_REPAIR_ROUNDS = 2
@@ -287,99 +287,23 @@ def detect_c_project(codebase_path: str | Path) -> CProject:
 
 def get_unity() -> Path:
     """
-    Return the cached Unity source directory, downloading it when necessary.
+    Return the folder holding Unity's source (unity.c, unity.h,
+    unity_internals.h).
 
     Unity is kept outside the analyzed project so users do not need to
-    install or modify their own project dependencies.
+    install or modify their own project dependencies. It is taken from
+    CHECKPOINT_UNITY_DIR or Checkpoint's cache, and downloaded only when the
+    user allows it; see agent/dependency_cache.py.
     """
-    cache_root = (
-        Path.home()
-        / ".cache"
-        / "checkpoint"
-        / "c"
-        / f"unity-{UNITY_VERSION}"
-    )
-
-    source_dir = cache_root / "src"
-    required_files = (
-        "unity.c",
-        "unity.h",
-        "unity_internals.h",
-    )
-
-    if all((source_dir / name).is_file() for name in required_files):
-        if all((source_dir / name).stat().st_size > 0 for name in required_files):
-            return source_dir
-
-    source_dir.mkdir(parents=True, exist_ok=True)
-
-    temporary_dir = cache_root / "src_download"
-    temporary_dir.mkdir(parents=True, exist_ok=True)
-
-    curl = shutil.which("curl")
-
-    if not curl:
-        raise CProjectError(
-            "Unity is not cached and curl is unavailable. "
-            "Install curl or provision Unity manually."
-        )
-
     try:
-        for filename in required_files:
-            url = f"{UNITY_BASE_URL}/{filename}"
-            temporary_file = temporary_dir / filename
+        files = dependency_cache.ensure(dependency_cache.UNITY)
+    except dependency_cache.DependencyError as error:
+        raise CProjectError(str(error)) from error
 
-            try:
-                result = subprocess.run(
-                    [
-                        curl,
-                        "--fail",
-                        "--location",
-                        "--silent",
-                        "--show-error",
-                        "--output",
-                        str(temporary_file),
-                        url,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise CProjectError(
-                    f"Downloading Unity {filename} timed out."
-                ) from exc
-
-            if result.returncode != 0:
-                raise CProjectError(
-                    f"Could not download Unity {filename}: "
-                    f"{result.stderr.strip() or 'curl failed'}"
-                )
-
-            if (
-                not temporary_file.is_file()
-                or temporary_file.stat().st_size == 0
-            ):
-                raise CProjectError(
-                    f"Downloaded Unity file is empty: {filename}"
-                )
-
-        for filename in required_files:
-            os.replace(
-                temporary_dir / filename,
-                source_dir / filename,
-            )
-
-    finally:
-        shutil.rmtree(temporary_dir, ignore_errors=True)
-
-    if not all((source_dir / name).is_file() for name in required_files):
-        raise CProjectError(
-            "Unity dependency provisioning did not produce all required files."
-        )
-
-    return source_dir
+    folders = {path.parent for path in files.values()}
+    if len(folders) != 1:
+        raise CProjectError("Unity's files must all be in one folder.")
+    return folders.pop()
 
 
 # ---------------------------------------------------------------------------
@@ -952,7 +876,7 @@ def configure_cmake_project(
     command.append(f"-DCMAKE_C_STANDARD={C_STANDARD}")
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -994,7 +918,7 @@ def compile_cmake_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -1034,7 +958,7 @@ def execute_cmake_tests(
     report_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             [str(executable)],
             cwd=workspace_dir,
             capture_output=True,
@@ -1166,7 +1090,7 @@ def compile_plain_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=project.root,
             capture_output=True,
@@ -1221,7 +1145,7 @@ def execute_plain_tests(
     report_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             [str(executable)],
             cwd=workspace_dir,
             capture_output=True,
@@ -1483,8 +1407,8 @@ Return a corrected Unity test function that compiles.
 - Do not weaken an assertion merely to make the test compile.
 - If the test cannot be fixed using the available public API,
   return an empty test_method.
-- Use LSP context as supplementary information about symbols,
-  definitions, references, and relationships between source files.
+- Use LSP context as supplementary information about symbols (each
+  file's types, members and signatures).
 - Prefer concrete source-code evidence over LSP metadata.
 """
 

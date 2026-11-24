@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from agent.crawl_config import prune
 from lsp.context import FileContext
+from lsp.relations import RelationBudget, collect_relations
 from lsp.language import detect_language
 
 if TYPE_CHECKING:
@@ -179,6 +180,10 @@ class LSPManager:
 
         self._stack = AsyncExitStack()
         self.clients = {}
+
+        # Definitions and references: which request types each language
+        # still gets, and the run's request budget (lsp/relations.py).
+        self.relations = RelationBudget()
 
         # Every client started, including ones given up on later: all of
         # them are stopped on exit.
@@ -369,4 +374,18 @@ class LSPManager:
             )
             return None
 
-        return FileContext(file_path=file_path, language=language, symbols=symbols)
+        # Where the file's main symbols are defined and used in other files.
+        # Optional: a server that cannot answer leaves the symbols as they are.
+        definitions, references = [], []
+        try:
+            definitions, references = await collect_relations(
+                client, language, file_path, self.codebase_path, symbols, self.relations
+            )
+        except TimeoutError:
+            self.relations.turn_off(language, "definitionProvider", "timed out")
+            self.relations.turn_off(language, "referencesProvider", "timed out")
+
+        return FileContext(
+            file_path=file_path, language=language, symbols=symbols,
+            definitions=definitions, references=references,
+        )

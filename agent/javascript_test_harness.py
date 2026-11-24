@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from utils.output_redaction import save_json
 from typing import Any
 
 from backend.progress_logging import progress
+from agent import process_tree
 from agent.crawl_config import GENERATED_MARKER, mark_generated
 
 import asyncio
@@ -68,6 +68,18 @@ class TestCase:
     errors: list[str] = field(default_factory=list)
     repairs: int = 0
     reason: str = ""
+    # ".test.ts" for TypeScript projects: Vitest compiles TypeScript itself.
+    extension: str = ".test.js"
+
+
+JS_TEST_EXTENSION = ".test.js"
+TS_TEST_EXTENSION = ".test.ts"
+TEST_EXTENSIONS = (JS_TEST_EXTENSION, TS_TEST_EXTENSION)
+
+
+def test_extension_for(language: str) -> str:
+    """The generated test file extension for a target language."""
+    return TS_TEST_EXTENSION if language == "typescript" else JS_TEST_EXTENSION
 
 
 @dataclass
@@ -275,7 +287,7 @@ def clean_test(body, imports):
     return body, normalized_imports, ""
 
 
-def make_cases(prefix, items, body_of, imports_of):
+def make_cases(prefix, items, body_of, imports_of, extension=JS_TEST_EXTENSION):
     """
     Clean generated tests and split them into usable and rejected cases.
 
@@ -304,6 +316,7 @@ def make_cases(prefix, items, body_of, imports_of):
             body=body if body is not None else original,
             source=item,
             reason=reason,
+            extension=extension,
         )
 
         if reason:
@@ -315,11 +328,24 @@ def make_cases(prefix, items, body_of, imports_of):
 
 
 def _checkpoint_vitest_paths():
-    """Resolve Node.js and the Vitest installation bundled with Checkpoint."""
+    """
+    Resolve Node.js and the Vitest installation bundled with Checkpoint.
+
+    The packaged app sets CHECKPOINT_NODE (Electron itself, run as Node) and
+    CHECKPOINT_VITEST (Vitest unpacked from app.asar); see testRuntime.js.
+    Development uses `node` on PATH and the repository's node_modules.
+    Never runs npm or npx: a missing tool is an error that says what to do.
+    """
 
     checkpoint_root = Path(__file__).resolve().parents[1]
-    node = shutil.which("node")
-    vitest = checkpoint_root / "node_modules" / "vitest" / "vitest.mjs"
+    node = os.environ.get("CHECKPOINT_NODE") or shutil.which("node")
+    vitest = Path(os.environ.get("CHECKPOINT_VITEST") or checkpoint_root / "node_modules" / "vitest" / "vitest.mjs")
+
+    if os.environ.get("CHECKPOINT_NODE") and not Path(node).is_file():
+        raise RuntimeError(
+            f"The Node.js runtime Checkpoint was given (CHECKPOINT_NODE) does not exist: {node}. "
+            "Reinstall Checkpoint, or unset CHECKPOINT_NODE to use Node.js from PATH."
+        )
 
     if not node:
         raise RuntimeError(
@@ -328,18 +354,29 @@ def _checkpoint_vitest_paths():
         )
 
     if not vitest.is_file():
-        # Vitest is one of Checkpoint's development dependencies
-        # (package.json), so it is present only after `npm install`.
+        if os.environ.get("CHECKPOINT_VITEST"):
+            raise RuntimeError(
+                f"Checkpoint's bundled Vitest was not found: {vitest}. The installation is "
+                "incomplete; reinstall Checkpoint."
+            )
+        # Development: Vitest is installed with Checkpoint's dependencies.
         raise RuntimeError(
             f"Checkpoint's Vitest installation was not found: {vitest}. "
-            "JavaScript tests need Checkpoint's development dependencies: "
+            "JavaScript tests need Checkpoint's dependencies: "
             "run `npm install` in the Checkpoint folder."
         )
 
     return node, vitest
 
 
-def _safe_test_filename(name: str) -> str:
+def _node_environment():
+    """The environment for the Vitest process: Electron must be told to act as Node."""
+    if os.environ.get("CHECKPOINT_NODE_IS_ELECTRON") == "1":
+        return {**os.environ, "ELECTRON_RUN_AS_NODE": "1"}
+    return None
+
+
+def _safe_test_filename(name: str, extension: str = JS_TEST_EXTENSION) -> str:
     """
     Convert a generated test name into a safe JavaScript filename.
 
@@ -350,13 +387,13 @@ def _safe_test_filename(name: str) -> str:
     safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)
     if safe_name != name:
         safe_name += "-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
-    return f"{safe_name}.test.js"
+    return f"{safe_name}{extension}"
 
 
 def _write_test_file(directory: Path, case: TestCase) -> Path:
     """Write one generated test and its imports to an isolated file."""
 
-    test_path = directory / _safe_test_filename(case.name)
+    test_path = directory / _safe_test_filename(case.name, getattr(case, "extension", JS_TEST_EXTENSION))
 
     contents = "\n".join(case.imports)
     if contents:
@@ -372,7 +409,14 @@ def _write_test_file(directory: Path, case: TestCase) -> Path:
 # import its sources as "../<path>". The folder is made for this run only
 # (never an existing one), tagged so the crawlers skip it, and on the way out
 # only the files Checkpoint wrote there are removed.
+#
+# What Checkpoint wrote is recorded in the folder's manifest (file names, the
+# SHA-256 of what was written, and the run's process ID). The folder name and
+# the marker alone never authorise a deletion: a file is removed only when it
+# is listed there, is still a plain file directly in the folder, and still
+# holds exactly what Checkpoint wrote.
 GENERATED_DIR_PREFIX = "checkpoint-generated-tests-"
+GENERATED_MANIFEST = ".checkpoint-generated-files.json"
 CLEANUP_ATTEMPTS = 5
 CLEANUP_RETRY_SECONDS = 0.2
 
@@ -394,6 +438,92 @@ def _remove_file(path: Path) -> str | None:
     return f"Could not remove generated test file {path.name}: {type(last).__name__}."
 
 
+def _sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _is_plain_entry(folder: Path, entry: Path) -> bool:
+    """A regular file directly in `folder`: not a link, junction or folder."""
+    try:
+        return (
+            not entry.is_symlink()
+            and entry.is_file()
+            and entry.resolve().parent == folder.resolve()
+        )
+    except OSError:
+        return False
+
+
+def _is_own_subfolder(root: Path, folder: Path) -> bool:
+    """`folder` is a real folder directly inside `root`, not a link or junction elsewhere."""
+    try:
+        is_junction = getattr(folder, "is_junction", lambda: False)()
+        return (
+            not folder.is_symlink()
+            and not is_junction
+            and folder.is_dir()
+            and folder.resolve().parent == root.resolve()
+        )
+    except OSError:
+        return False
+
+
+def _remove_recorded(folder: Path, recorded: dict[str, str]) -> tuple[list[str], list[str]]:
+    """
+    Removes the recorded files from `folder` that still hold what was
+    recorded. Returns (warnings, names kept because they changed, are not
+    plain files, or are not plain names).
+    """
+    warnings, kept = [], []
+    for name, digest in sorted(recorded.items()):
+        if Path(name).name != name or name in (GENERATED_MARKER, GENERATED_MANIFEST, "", ".", ".."):
+            kept.append(name)                      # never a path, never our bookkeeping
+            continue
+        path = folder / name
+        if not path.exists() and not path.is_symlink():
+            continue
+        if not _is_plain_entry(folder, path) or _sha256(path) != digest:
+            kept.append(name)
+            continue
+        warning = _remove_file(path)
+        if warning:
+            warnings.append(warning)
+    return warnings, kept
+
+
+def _finish_folder(folder: Path) -> list[str]:
+    """
+    Removes the manifest, the marker and the folder once nothing else is
+    left. A folder that has to stay keeps its marker, so the crawlers keep
+    skipping it.
+    """
+    others = [
+        entry for entry in folder.iterdir()
+        if entry.name not in (GENERATED_MARKER, GENERATED_MANIFEST)
+    ] if folder.is_dir() else []
+    if others:
+        if not (folder / GENERATED_MARKER).exists():
+            mark_generated(folder)
+        return [
+            f"Left the generated test folder {folder.name} in the project because it still "
+            f"holds {len(others)} item(s) Checkpoint could not remove or did not create. "
+            "It is marked as generated, so Checkpoint will not analyse it; delete it "
+            "yourself once you have checked its contents."
+        ]
+    warnings = [w for w in (_remove_file(folder / GENERATED_MANIFEST),
+                            _remove_file(folder / GENERATED_MARKER)) if w]
+    try:
+        folder.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        warnings.append(f"Could not remove the empty generated test folder {folder.name}.")
+    return warnings
+
+
 class GeneratedTestDirectory:
     """
     The folder one run's generated tests are written to, inside the project.
@@ -407,18 +537,32 @@ class GeneratedTestDirectory:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.path: Path | None = None
-        self.created: set[Path] = set()
+        self.real_path: Path | None = None
+        self.written: dict[str, str] = {}
         self.warnings: list[str] = []
 
     def __enter__(self):
         self.path = Path(tempfile.mkdtemp(prefix=GENERATED_DIR_PREFIX, dir=self.root))
+        self.real_path = self.path.resolve()
         mark_generated(self.path)
-        self.created.add(self.path / GENERATED_MARKER)
+        self._save_manifest()
         return self
+
+    @property
+    def created(self) -> set[Path]:
+        """The test files this run wrote and has not yet removed."""
+        return {self.path / name for name in self.written}
+
+    def _save_manifest(self) -> None:
+        data = {"owner_pid": os.getpid(), "files": dict(sorted(self.written.items()))}
+        staging = self.path / (GENERATED_MANIFEST + ".tmp")
+        staging.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(staging, self.path / GENERATED_MANIFEST)
 
     def write(self, case: TestCase) -> Path:
         path = _write_test_file(self.path, case)
-        self.created.add(path)
+        self.written[path.name] = _sha256(path)
+        self._save_manifest()
         return path
 
     def __exit__(self, exc_type, exc, traceback):
@@ -426,78 +570,94 @@ class GeneratedTestDirectory:
         return False
 
     def cleanup(self) -> list[str]:
-        warnings = []
-        marker = self.path / GENERATED_MARKER
-        for path in sorted(self.created - {marker}):
-            warning = _remove_file(path)
-            if warning:
-                warnings.append(warning)
+        if self.path is None or (not self.path.exists() and not self.path.is_symlink()):
+            return []
+        # If the folder was swapped for a link or junction while the run was
+        # going, nothing in it is ours to delete.
+        if not _is_own_subfolder(self.root, self.path) or self.path.resolve() != self.real_path:
+            return [
+                f"The generated test folder {self.path.name} was replaced during the run; "
+                "nothing was removed from it."
+            ]
 
-        # The marker goes last, and only once everything else of ours is
-        # gone: a folder that has to stay must keep it, or the crawlers would
-        # analyse the leftover tests as project code.
-        remaining = [p for p in self.created - {marker} if p.exists()]
-        if not remaining:
-            warning = _remove_file(marker)
-            if warning:
-                warnings.append(warning)
-        self.created.clear()
-
-        try:
-            self.path.rmdir()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            leftover = sorted(entry.name for entry in self.path.iterdir()) if self.path.is_dir() else []
-            if self.path.is_dir() and not marker.exists():
-                mark_generated(self.path)  # keep it out of later analysis
+        warnings, kept = _remove_recorded(self.path, self.written)
+        for name in kept:
             warnings.append(
-                f"Left the generated test folder {self.path.name} in the project because it still "
-                f"holds {len(leftover)} item(s) Checkpoint could not remove or did not create. "
-                "It is marked as generated, so Checkpoint will not analyse it."
+                f"Kept {name} in {self.path.name}: it changed after Checkpoint wrote it."
             )
+        self.written = {
+            name: digest for name, digest in self.written.items() if (self.path / name).exists()
+        }
+        if self.written:
+            try:
+                self._save_manifest()
+            except OSError:
+                pass
+        warnings.extend(_finish_folder(self.path))
         return warnings
+
+
+def _owner_is_running(pid) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return pid == os.getpid() or process_tree.pid_alive(pid)
 
 
 def remove_stale_generated_directories(root: Path) -> tuple[list[str], list[str]]:
     """
     Removes generated test folders an earlier run left in the project (for
-    example when the app was closed mid-run). Only folders that carry
-    Checkpoint's marker and hold nothing but generated tests are removed.
+    example when the app was closed mid-run).
+
+    Only files the folder's manifest records, still holding what was
+    recorded, are removed; anything else is kept, and so is the folder. A
+    folder whose run is still going (its process is alive) is left alone.
 
     Returns (removed folder names, warnings).
     """
     removed, warnings = [], []
-    for folder in sorted(Path(root).glob(GENERATED_DIR_PREFIX + "*")):
-        if folder.is_symlink() or not folder.is_dir() or not (folder / GENERATED_MARKER).is_file():
+    root = Path(root)
+    for folder in sorted(root.glob(GENERATED_DIR_PREFIX + "*")):
+        if not _is_own_subfolder(root, folder) or not (folder / GENERATED_MARKER).is_file():
             continue
-        entries = list(folder.iterdir())
-        ours = all(
-            entry.is_file() and not entry.is_symlink()
-            and (entry.name == GENERATED_MARKER or entry.name.endswith(".test.js"))
-            for entry in entries
-        )
-        if not ours:
+        try:
+            manifest = json.loads((folder / GENERATED_MANIFEST).read_text(encoding="utf-8"))
+            recorded = manifest["files"]
+            owner = manifest.get("owner_pid")
+            if not isinstance(recorded, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in recorded.items()
+            ):
+                raise ValueError("bad files")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             warnings.append(
-                f"Left the earlier generated test folder {folder.name}: it holds files "
-                "Checkpoint did not create."
+                f"Left the earlier generated test folder {folder.name}: it has no readable record "
+                "of the files Checkpoint wrote, so nothing in it was removed. It is marked as "
+                "generated and is not analysed; delete it yourself once you have checked it."
             )
             continue
-        problems = [w for w in (_remove_file(entry) for entry in entries) if w]
-        try:
-            folder.rmdir()
+        if _owner_is_running(owner):
+            continue                               # another run is using it
+        problems, kept = _remove_recorded(folder, recorded)
+        if kept:
+            problems.append(
+                f"Kept {len(kept)} file(s) in {folder.name} that changed after Checkpoint wrote them."
+            )
+        finish = _finish_folder(folder)
+        if folder.exists():
+            warnings.extend(problems + finish)
+        else:
             removed.append(folder.name)
-        except OSError:
-            warnings.extend(problems or [f"Could not remove the earlier generated test folder {folder.name}."])
     return removed, warnings
+
 
 def _case_name_from_report_path(file_name: str) -> str:
     """Convert a Vitest report filename back to its generated case name."""
 
     filename = Path(file_name).name
 
-    if filename.endswith(".test.js"):
-        filename = filename[:-len(".test.js")]
+    for extension in TEST_EXTENSIONS:
+        if filename.endswith(extension):
+            filename = filename[:-len(extension)]
+            break
 
     return filename
 
@@ -505,7 +665,7 @@ def _find_repairable_cases(cases, repairable_failures):
     """Match Vitest file-level failures to their generated test cases."""
 
     cases_by_filename = {
-        _safe_test_filename(case.name): case
+        _safe_test_filename(case.name, getattr(case, "extension", JS_TEST_EXTENSION)): case
         for case in cases
     }
 
@@ -714,7 +874,7 @@ def make_fixer(llm, context_for=None):
         )
 
         prompt = f"""
-#### GENERATED TEST ({case.name}.test.js, with line numbers)
+#### GENERATED TEST ({case.name}{getattr(case, "extension", JS_TEST_EXTENSION)}, with line numbers)
 {numbered}
 
 #### VITEST ERRORS
@@ -1022,21 +1182,27 @@ def _execute_vitest(node, vitest, root, test_directory, cases, report_path):
         *[str(path) for path in test_paths],
     ]
 
+    # process_tree stops Vitest and every worker it started on timeout or
+    # cancellation; subprocess.run stopped only Vitest itself.
     try:
-        result = subprocess.run(
+        result = process_tree.run(
             command,
             cwd=root,
-            capture_output=True,
-            text=True,
+            env=_node_environment(),
             timeout=TEST_TIMEOUT_SECONDS,
-            check=False,
         )
 
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
+    except process_tree.ProcessTimeout as timeout:
+        message = (
             f"Vitest exceeded the {TEST_TIMEOUT_SECONDS}-second "
-            "execution timeout."
+            "execution timeout. Its processes were stopped."
         )
+        output = "\n".join(
+            part.strip() for part in (timeout.stdout, timeout.stderr) if part and part.strip()
+        )
+        if output:
+            message += f"\nOutput before the timeout:\n{output[-8000:]}"
+        raise RuntimeError(message) from None
 
     except OSError as error:
         raise RuntimeError(

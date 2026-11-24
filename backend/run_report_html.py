@@ -326,6 +326,7 @@ button.more:hover { text-decoration: underline; }
 
   var STAGES = {
     build_database: "Read the code into the database",
+    generate_lsp_context: "Collect code-navigation (LSP) context",
     generate_file_summaries: "Summarise each file",
     build_summary_database: "Store the summaries",
     generate_directory_summaries: "Summarise each folder",

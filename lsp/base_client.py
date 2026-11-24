@@ -98,10 +98,7 @@ class LSPClient:
 
         results = await self._client.request_definition(relative_path, position)
         
-        if results is None:
-            return []  
-        
-        return [Definition(location=self._convert_location(location)) for location in results]
+        return [Definition(location=self._convert_location(location)) for location in self._as_list(results)]
     
 
 
@@ -128,10 +125,7 @@ class LSPClient:
                     position,
         )
 
-        if results is None:
-            return []
-        
-        return [Reference(location=self._convert_location(location)) for location in results]
+        return [Reference(location=self._convert_location(location)) for location in self._as_list(results)]
     
 
     async def get_document_symbols(self, file_path):
@@ -153,19 +147,55 @@ class LSPClient:
         return [self._convert_document_symbol(symbol) for symbol in results]
 
     
-    def _convert_location(self, location: Location) -> Location:
+    def supports(self, provider: str) -> bool | None:
+        """
+        Whether the server advertised a capability ("definitionProvider",
+        "referencesProvider"). None when the capabilities cannot be read, so
+        the caller may try once and fall back on failure.
+        """
+        capabilities = None
+        for owner in (self._client, getattr(self._client, "_server", None)):
+            if owner is None:
+                continue
+            for attr in ("server_capabilities", "capabilities", "_server_capabilities"):
+                value = getattr(owner, attr, None)
+                if value is not None and not callable(value):
+                    capabilities = value
+                    break
+            if capabilities is not None:
+                break
+        if capabilities is None:
+            return None
+        snake = "".join("_" + c.lower() if c.isupper() else c for c in provider)
+        if isinstance(capabilities, dict):
+            value = capabilities.get(provider, capabilities.get(snake))
+        else:
+            value = getattr(capabilities, snake, getattr(capabilities, provider, None))
+        return bool(value)
+
+    @staticmethod
+    def _as_list(results):
+        """Answers may be None, one Location, or a list of Locations or LocationLinks."""
+        if results is None:
+            return []
+        return list(results) if isinstance(results, (list, tuple)) else [results]
+
+    def _convert_location(self, location) -> Location:
             """
-            Convert a location from the LSP client to the internal Location model.
-            Args:
-                location: The location object from the LSP client.
-            Returns:
-                Location: The converted Location object.
+            Convert a Location, or a LocationLink (target_uri with
+            target_selection_range / target_range), to the internal Location.
             """
+            uri = getattr(location, "uri", None) or getattr(location, "target_uri", None)
+            span = (
+                getattr(location, "range", None)
+                or getattr(location, "target_selection_range", None)
+                or getattr(location, "target_range", None)
+            )
             return Location(
-                file_path=location.uri,
+                file_path=str(uri),
                 range=Range(
-                    start=ModelPosition(line=location.range.start.line, character=location.range.start.character),
-                    end=ModelPosition(line=location.range.end.line, character=location.range.end.character)
+                    start=ModelPosition(line=span.start.line, character=span.start.character),
+                    end=ModelPosition(line=span.end.line, character=span.end.character)
                 )
             )
     

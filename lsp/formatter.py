@@ -53,7 +53,7 @@ import logging
 from pathlib import Path
 
 from lsp.context import FileContext
-from lsp.paths import prompt_path
+from lsp.paths import prompt_path, scrub_paths
 
 logger = logging.getLogger(__name__)
 
@@ -80,11 +80,11 @@ def _text(value, default="") -> str:
     return " ".join(str(value).split()) or default
 
 
-def format_lsp_symbol(symbol, depth=0):
+def format_lsp_symbol(symbol, depth=0, root=None):
     """Format a document symbol and its nested children (unbounded)."""
 
     indent = "  " * depth
-    detail = _text(getattr(symbol, "detail", None))
+    detail = scrub_paths(_text(getattr(symbol, "detail", None)), root)
     detail = f" — {detail}" if detail else ""
 
     lines = [
@@ -93,12 +93,12 @@ def format_lsp_symbol(symbol, depth=0):
     ]
 
     for child in getattr(symbol, "children", None) or []:
-        lines.extend(format_lsp_symbol(child, depth + 1))
+        lines.extend(format_lsp_symbol(child, depth + 1, root))
 
     return lines
 
 
-def _symbol_lines(symbols, max_lines: int, max_depth: int) -> tuple[list[str], int]:
+def _symbol_lines(symbols, max_lines: int, max_depth: int, root=None) -> tuple[list[str], int]:
     """
     Symbol lines in file order, depth-first, at most max_lines of them and
     max_depth levels deep. Returns (lines, how many symbols were left out).
@@ -113,7 +113,8 @@ def _symbol_lines(symbols, max_lines: int, max_depth: int) -> tuple[list[str], i
             if depth >= max_depth or len(lines) >= max_lines:
                 omitted += 1 + _count(children)
                 continue
-            detail = _text(getattr(symbol, "detail", None))
+            # Some servers put file paths in detail; they must not reach the AI.
+            detail = scrub_paths(_text(getattr(symbol, "detail", None)), root)
             lines.append(
                 f"{'  ' * depth}- {_text(getattr(symbol, 'kind', None), '?')}: "
                 f"{_text(getattr(symbol, 'name', None), '?')}"
@@ -133,7 +134,9 @@ def _location_line(item, root=None) -> str | None:
     """A definition or reference location, with its path made prompt-safe."""
     try:
         location = item.location
-        return f"- {prompt_path(location.file_path, root)}: line {location.range.start.line + 1}"
+        line = f"- {prompt_path(location.file_path, root)}: line {location.range.start.line + 1}"
+        symbol = _text(getattr(item, "symbol", None))
+        return f"{line} ({symbol})" if symbol else line
     except AttributeError:
         return None
 
@@ -159,7 +162,7 @@ def format_file_context(
 
         symbols = getattr(file_context, "symbols", None) or []
         if symbols:
-            lines, omitted = _symbol_lines(symbols, max_symbols, MAX_SYMBOL_DEPTH)
+            lines, omitted = _symbol_lines(symbols, max_symbols, MAX_SYMBOL_DEPTH, root)
             sections.append("Document Symbols:")
             sections.extend(lines)
             if omitted:
@@ -168,13 +171,13 @@ def format_file_context(
         definitions = [line for line in (_location_line(d, root) for d in getattr(file_context, "definitions", None) or [])
                        if line][:MAX_DEFINITIONS]
         if definitions:
-            sections.append("Definitions:")
+            sections.append("Definitions in other files:")
             sections.extend(definitions)
 
         references = [line for line in (_location_line(r, root) for r in getattr(file_context, "references", None) or [])
                       if line][:MAX_REFERENCES]
         if references:
-            sections.append("References:")
+            sections.append("Used in other files (references):")
             sections.extend(references)
     except Exception as error:  # a malformed context must not break the prompt
         logger.warning("Skipped unreadable LSP context for one file (%s).", type(error).__name__)

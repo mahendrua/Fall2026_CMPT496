@@ -25,6 +25,7 @@ from agent.test_harness import (
 from agent.javascript_test_harness import (
     check_tests as check_javascript_tests,
     make_cases as make_javascript_cases,
+    test_extension_for as javascript_test_extension,
     make_fixer as make_javascript_fixer,
     write_results as write_javascript_results,
 )
@@ -171,7 +172,7 @@ class UTVAgent:
         progress(f"Selected {target_language} unit-test validation.", 8)
 
         code_collection = None
-        if target_language in ("csharp", "javascript", "java", "cpp", "c", "kotlin"):
+        if target_language in ("csharp", "javascript", "typescript", "java", "cpp", "c", "kotlin"):
             if self._injected_model is None:
                 self.llm = make_llm()
             else:
@@ -201,7 +202,7 @@ class UTVAgent:
 
         self._loop = (
             asyncio.new_event_loop()
-            if target_language in ("csharp", "javascript", "java", "cpp", "c", "kotlin")
+            if target_language in ("csharp", "javascript", "typescript", "java", "cpp", "c", "kotlin")
             else None
         )
         try:
@@ -253,13 +254,14 @@ class UTVAgent:
                 codebase_subdir,
             )
 
-        elif state["target_language"] == "javascript":
+        elif state["target_language"] in ("javascript", "typescript"):
 
             cases, rejected = make_javascript_cases(
                 "UT",
                 test_items,
                 body_of=lambda test: test.unit_test,
                 imports_of=lambda test: test.imports,
+                extension=javascript_test_extension(state["target_language"]),
             )
 
             code_collection = state.get("code_collection")
@@ -714,7 +716,7 @@ class UTVAgent:
         if state["target_language"] == "python":
             write_python_results(test_run, codebase_subdir, to_json)
 
-        elif state["target_language"] == "javascript":
+        elif state["target_language"] in ("javascript", "typescript"):
             write_javascript_results(test_run, codebase_subdir, to_json)
 
         elif state["target_language"] == "java":

@@ -117,3 +117,100 @@ def start_failure_message(tool: str, command: str, error: OSError) -> str:
         f"Could not start {tool} ({command}): {error}. Check that {tool} is installed "
         "and that the project's wrapper script is valid for this operating system."
     )
+
+
+# ---------------------------------------------------------------------------
+# Offline-first dependency policy (audit M8)
+# ---------------------------------------------------------------------------
+# Checkpoint adds JUnit to the build it runs, and a build can fetch anything.
+# Unless the user allows downloads (CHECKPOINT_DOWNLOADS=on), Gradle runs
+# with --offline and Maven with -o, so dependencies come only from the local
+# caches, and a project wrapper whose distribution is not cached yet is not
+# run at all, because it would download it first.
+#
+# These flags stop the build tools' own dependency resolution. They are not
+# network isolation: a build script can still open connections itself.
+# Project files, including dependency-verification metadata, are never
+# changed; verification still applies in offline mode.
+
+_WRAPPER_PROPERTIES = {
+    "gradle": ("gradle", "wrapper", "gradle-wrapper.properties"),
+    "maven": (".mvn", "wrapper", "maven-wrapper.properties"),
+}
+
+
+def _wrapper_distribution(root: Path, tool: str) -> str | None:
+    """The distributionUrl from the project's wrapper properties, if any."""
+    properties = Path(root).joinpath(*_WRAPPER_PROPERTIES[tool])
+    try:
+        for line in properties.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "distributionUrl" and value.strip():
+                return value.strip().replace(r"\:", ":")    # .properties escapes ':'
+    except OSError:
+        return None
+    return None
+
+
+def _distribution_cached(url: str, tool: str) -> bool:
+    """Whether the wrapper's distribution has already been unpacked locally."""
+    name = url.rstrip("/").rsplit("/", 1)[-1]
+    name = name[:-4] if name.endswith(".zip") else name
+    if tool == "gradle":
+        home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
+    else:
+        home = Path(os.environ.get("MAVEN_USER_HOME") or Path.home() / ".m2")
+    dists = home / "wrapper" / "dists" / name
+    try:
+        # Gradle: dists/<name>/<hash>/<name>.zip.ok marks a finished unpack.
+        # Maven:  dists/<name>/<hash>/<unpacked folder>.
+        for entry in dists.iterdir():
+            if entry.is_dir() and any(entry.iterdir()):
+                if tool != "gradle" or any(p.name.endswith(".ok") for p in entry.iterdir()):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def offline_build_args(command: str, root: Path, tool: str) -> list[str]:
+    """
+    Extra arguments for running `command` (a Gradle or Maven command) under
+    the download policy: [] when downloads are allowed, else the tool's
+    offline flag.
+
+    Raises BuildToolNotFound when downloads are off and `command` is the
+    project's wrapper whose distribution is not cached, since running it
+    would download that distribution.
+    """
+    from agent.dependency_cache import DOWNLOAD_SETTING, downloads_enabled
+
+    if downloads_enabled():
+        return []
+    is_wrapper = Path(str(command)).name.lower().startswith(("gradlew", "mvnw"))
+    if is_wrapper:
+        url = _wrapper_distribution(root, tool)
+        if url and not _distribution_cached(url, tool):
+            label = "Gradle" if tool == "gradle" else "Maven"
+            raise BuildToolNotFound(
+                f"The project's {label} wrapper would download {label} from {url} before building, "
+                f"and Checkpoint does not download build tools unless you allow it. Run the wrapper "
+                f"once yourself (for example `{Path(str(command)).name} --version` in {root}), install "
+                f"{label} on PATH, or add {DOWNLOAD_SETTING}=on to .env."
+            )
+    return ["--offline"] if tool == "gradle" else ["-o"]
+
+
+OFFLINE_FAILURE_HINT = (
+    "Checkpoint runs builds offline unless CHECKPOINT_DOWNLOADS=on is set, so every dependency, "
+    "including the JUnit libraries Checkpoint adds, must already be in the local Gradle or Maven "
+    "cache. Build the project once with network access, or add CHECKPOINT_DOWNLOADS=on to .env."
+)
+
+
+def offline_failure_hint(output: str) -> str:
+    """OFFLINE_FAILURE_HINT when a build failed because something was not cached offline, else ""."""
+    text = (output or "").lower()
+    markers = ("no cached version", "offline mode", "cannot access central", "in offline mode",
+               "could not resolve dependencies", "could not resolve all", "non-resolvable")
+    return OFFLINE_FAILURE_HINT if any(marker in text for marker in markers) else ""

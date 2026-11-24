@@ -15,6 +15,7 @@ from typing import Any, Literal
 from xml.etree import ElementTree as ET
 
 from agent.crawl_config import mark_generated
+from agent.harness_common import run_owned_tool
 from agent.llm import DailyLimitError, RateLimitTimeoutError
 from agent.structured_output.UTV_output import TestRepair
 from backend.progress_logging import progress
@@ -801,7 +802,7 @@ def configure_cmake_project(
         command.append(f"-DCMAKE_PREFIX_PATH={prefix}")
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -843,7 +844,7 @@ def compile_cmake_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -889,7 +890,7 @@ def execute_cmake_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -1064,7 +1065,7 @@ def compile_plain_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=project.root,
             capture_output=True,
@@ -1114,7 +1115,7 @@ def execute_plain_tests(
     ]
 
     try:
-        return subprocess.run(
+        return run_owned_tool(
             command,
             cwd=workspace_dir,
             capture_output=True,
@@ -1371,8 +1372,8 @@ Return a corrected GoogleTest test declaration that compiles.
 - Do not weaken an assertion merely to make the test compile.
 - If the test cannot be fixed using the available public API,
   return an empty test_method.
-- Use LSP context as supplementary information about symbols,
-  definitions, references, and relationships between source files.
+- Use LSP context as supplementary information about symbols (each
+  file's types, members and signatures).
 - Do not assume a symbol is publicly accessible merely because LSP
   identifies it. Verify accessibility using source-code evidence.
 - Prefer concrete source-code evidence over LSP metadata.

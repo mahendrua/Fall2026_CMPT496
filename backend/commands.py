@@ -94,6 +94,12 @@ LSP_OFF_MESSAGE = (
     "the project's language (see lsp/README.md)."
 )
 
+LSP_MISSING_MESSAGE = (
+    "Note: code navigation (LSP) is on, but no LSP context has been created for "
+    "this project, so this step continues without it. Run \"Create LSP Context\" "
+    "first to include it."
+)
+
 # Per-file LSP warnings shown on the Complete screen; the rest are counted.
 MAX_LSP_WARNINGS_SHOWN = 5
 
@@ -121,13 +127,16 @@ def load_lsp_context(codebase):
         return None
 
     try:
-        return load_codebase_context(codebase)
+        context = load_codebase_context(codebase)
     except StaleContextError as exc:
         progress(f"Warning: {exc} This step continues without LSP context.")
         return None
     except ContextStorageError as exc:
         progress(f"Warning: Could not load LSP context: {exc}")
         return None
+    if context is None:
+        progress(LSP_MISSING_MESSAGE)
+    return context
 
 
 RAG_PIPELINES = ("simple", "adaptive", "corrective")
@@ -514,7 +523,7 @@ class Commands:
     # Estimation Commands
     # -----------------------------------------------------
 
-    def estimate_tokens(self, codebase: str, individualStep = True):
+    def estimate_tokens(self, codebase: str, individualStep = True, rag_pipeline: str = "simple"):
         """
         Estimate token usage for a full pipeline run without calling any LLM.
         """
@@ -522,7 +531,7 @@ class Commands:
         def task():
             progress("Estimating token usage...")
 
-            result = estimate_pipeline(codebase, app_dir=self.app_dir)
+            result = estimate_pipeline(codebase, app_dir=self.app_dir, rag_pipeline=rag_pipeline)
 
             # _run_command only marks a command failed when it raises, so a
             # returned failure dict would surface as success to the frontend.

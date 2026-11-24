@@ -48,6 +48,7 @@ from agent.test_harness import (
 from agent.javascript_test_harness import (
     check_tests as check_javascript_tests,
     make_cases as make_javascript_cases,
+    test_extension_for as javascript_test_extension,
     make_fixer as make_javascript_fixer,
     write_results as write_javascript_results,
 )
@@ -122,6 +123,18 @@ def route_after_adaptor(state: ITGraphState) -> str:
     if adaptive_rag.needs_more_context(state.get("adaptive_decisions", {})):
         return "multi_step_retriever"
     return "test_generator"
+
+
+def unique_workflow_name(name, used: set) -> str:
+    """`name`, or `name (2)`, `name (3)`... when it is already in `used` (case-insensitive)."""
+    base = " ".join(str(name or "").split()) or "Workflow"
+    candidate, number = base, 2
+    while candidate.lower() in used:
+        candidate = f"{base} ({number})"
+        number += 1
+    used.add(candidate.lower())
+    return candidate
+
 
 class ITAgent:
     """
@@ -447,6 +460,7 @@ class ITAgent:
         progress("Structured output parsed.", 26)
 
         workflow_groups = []
+        used_names = set()
 
         progress(f"Found {len(output.workflows)} workflows.", 27)
 
@@ -461,9 +475,13 @@ class ITAgent:
 
             progress(f"Matched {len(grouped_rules)} rules.", 28)
 
+            # Contexts, grades and tests are stored by workflow name, so two
+            # workflows the AI gave the same name would overwrite each other.
+            name = unique_workflow_name(workflow.workflow_name, used_names)
+
             workflow_groups.append(
                 WorkflowGroup(
-                    workflow_name=workflow.workflow_name,
+                    workflow_name=name,
                     workflow_description=workflow.workflow_description,
                     rules=grouped_rules
                 )
@@ -1019,12 +1037,13 @@ class ITAgent:
                 imports_of=lambda test: test.imports,
             )
 
-        elif target_language == "javascript":
+        elif target_language in ("javascript", "typescript"):
             cases, rejected = make_javascript_cases(
                 "IT",
                 list(enumerate(integration_tests, 1)),
                 body_of=lambda test: test.integration_test,
                 imports_of=lambda test: test.imports,
+                extension=javascript_test_extension(target_language),
             )
 
         elif target_language == "java":
@@ -1140,7 +1159,7 @@ class ITAgent:
                 ),
             )
 
-        elif target_language == "javascript":
+        elif target_language in ("javascript", "typescript"):
 
             test_run = check_javascript_tests(
                 "Integration",
@@ -1611,7 +1630,7 @@ async def _generate_single_test(
         - The output must represent one end-to-end workflow test.
         - The integration_test field must contain only the executable test implementation.
         - Imports must be returned separately.
-        - Use LSP context to understand symbols, definitions, references, and relationships between files.
+        - Use LSP context (each file's types, members and signatures) to understand code structure.
         - Treat LSP information as supplementary structural metadata, not as proof of implementation details.
         - Prefer concrete source code over LSP metadata when determining how classes, methods, and components behave.
         - Do not assume a symbol is public or accessible simply because it appears in LSP context.

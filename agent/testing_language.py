@@ -59,6 +59,16 @@ LANGUAGE_CONFIG = {
             ),
         ),
     },
+    # TypeScript runs on the same Vitest harness as JavaScript (Vitest
+    # compiles .ts itself). Its tests look like JavaScript tests, so it has
+    # no markers of its own: the source paths decide (see _js_family).
+    "typescript": {
+        "suffixes": {".ts", ".tsx", ".mts", ".cts"},
+        "framework": "vitest",
+        "strong_markers": (),
+        "weak_markers": (),
+        "raw_markers": (),
+    },
     "java": {
         "suffixes": {".java"},
         "framework": "junit5",
@@ -127,6 +137,34 @@ _LANGUAGE_SUFFIXES = {
 
 _AMBIGUOUS_SUFFIXES = {".h"}
 
+# Languages Checkpoint indexes (summaries, business rules, retrieval) but
+# cannot generate or run tests for. Named explicitly so a rule from one of
+# them gets a clear answer instead of "no source files".
+INDEX_ONLY_LANGUAGES = {
+    ".go": "Go",
+    ".rs": "Rust",
+}
+
+TEST_GENERATION_LANGUAGES = (
+    "Python (pytest), JavaScript and TypeScript (Vitest), Java and Kotlin (JUnit 5), "
+    "C (Unity), C++ (GoogleTest) and C# (xUnit)"
+)
+
+
+def _js_family(languages: set[str]) -> set[str]:
+    """JavaScript next to TypeScript is one TypeScript project: Vitest runs both."""
+    if languages == {"javascript", "typescript"}:
+        return {"typescript"}
+    return languages
+
+
+def _index_only_error(names: set[str]) -> ValueError:
+    return ValueError(
+        f"Checkpoint indexes {', '.join(sorted(names))} code for summaries and business rules, "
+        "but cannot generate tests for it yet. Test generation supports "
+        f"{TEST_GENERATION_LANGUAGES}."
+    )
+
 
 def _source_suffix(path: str | Path) -> str:
     """Return a source suffix while preserving the significant .C distinction."""
@@ -165,11 +203,11 @@ def detect_test_language(
         )
     }
 
-    languages = {
+    languages = _js_family({
         _LANGUAGE_SUFFIXES[suffix]
         for suffix in suffixes
         if suffix in _LANGUAGE_SUFFIXES
-    }
+    })
 
     if len(languages) > 1:
         raise ValueError(
@@ -197,6 +235,15 @@ def detect_test_language(
             )
 
         return _resolve_header_language(ambiguous_headers, codebase_path)
+
+    index_only = {
+        INDEX_ONLY_LANGUAGES[_source_suffix(source_path)]
+        for source_files in source_file_groups
+        for source_path in source_files
+        if _source_suffix(source_path) in INDEX_ONLY_LANGUAGES
+    }
+    if index_only:
+        raise _index_only_error(index_only)
 
     if codebase_path:
         return _project_source_language(codebase_path)
@@ -383,7 +430,7 @@ def _resolve_header_language(
         "No matching C or C++ translation units were found."
     )
 
-def _project_source_languages(codebase_path: str) -> set[str]:
+def _project_source_languages(codebase_path: str, index_only: set[str] | None = None) -> set[str]:
     """
     Collect supported source languages present in a project.
 
@@ -438,6 +485,8 @@ def _project_source_languages(codebase_path: str) -> set[str]:
             language = _LANGUAGE_SUFFIXES.get(suffix)
 
             if language is None:
+                if index_only is not None and suffix in INDEX_ONLY_LANGUAGES:
+                    index_only.add(INDEX_ONLY_LANGUAGES[suffix])
                 continue
 
             candidate = Path(dirpath) / name
@@ -460,7 +509,8 @@ def _project_source_language(codebase_path: str) -> str:
     Mixed-language projects are rejected when selected source paths do not
     provide enough evidence to identify the intended language.
     """
-    found = _project_source_languages(codebase_path)
+    index_only = set()
+    found = _js_family(_project_source_languages(codebase_path, index_only))
 
     if len(found) == 1:
         return next(iter(found))
@@ -471,6 +521,9 @@ def _project_source_language(codebase_path: str) -> str:
             "Cannot determine a test language because the project contains "
             f"multiple source languages: {detected}"
         )
+
+    if index_only:
+        raise _index_only_error(index_only)
 
     supported = ", ".join(sorted(LANGUAGE_CONFIG))
 
@@ -609,6 +662,10 @@ def detect_unit_test_language(tests) -> str:
     path_language = _path_language_from_tests(tests)
     body_language = _body_language_from_tests(tests)
 
+    # A TypeScript project's tests carry Vitest's (JavaScript) markers.
+    if path_language == "typescript" and body_language == "javascript":
+        body_language = "typescript"
+
     if path_language and body_language and path_language != body_language:
         raise ValueError(
             "Cannot determine a test language because the source files and "
@@ -625,6 +682,23 @@ def detect_unit_test_language(tests) -> str:
     raise ValueError(
         "Cannot determine a test language because the generated tests "
         f"do not identify a supported language: {supported}."
+    )
+
+
+def _typescript_variant(javascript_rules: str) -> str:
+    """The JavaScript/Vitest rules, rewritten for TypeScript sources."""
+    text = javascript_rules.replace("JAVASCRIPT / VITEST", "TYPESCRIPT / VITEST")
+    text = text.replace("Use valid JavaScript syntax. Do not use TypeScript-only syntax.",
+                        "Use valid TypeScript. Type annotations are allowed; the test is run by Vitest, "
+                        "which strips types without type-checking.")
+    text = text.replace("Use valid JavaScript syntax, not TypeScript-only syntax.",
+                        "Use valid TypeScript; the test is run by Vitest, which strips types.")
+    text = text.replace("`src/calculator.js`, use\n  `import { add } from \"../src/calculator.js\";`",
+                        "`src/calculator.ts`, use\n  `import { add } from \"../src/calculator.ts\";`")
+    text = text.replace("JavaScript import", "TypeScript import")
+    return text + (
+        "- Import types with `import type { ... }` when only a type is needed.\n"
+        "- Do not rely on tsconfig path aliases; use relative paths to the source files.\n"
     )
 
 
@@ -685,6 +759,9 @@ C# / XUNIT REQUIREMENTS:
   FluentAssertions, Xunit.SkippableFact, or other test packages, even if the
   codebase's own tests do.
 """
+
+    if target_language == "typescript":
+        return _typescript_variant(unit_test_generation_instructions("javascript", test_mode))
 
     if target_language == "javascript":
         return """
@@ -889,6 +966,9 @@ C# / XUNIT INTEGRATION TEST REQUIREMENTS:
 - Do not invent classes, constructors, methods, or namespaces.
 - Do not use Moq, FluentAssertions, or other additional test packages.
 """
+
+    if target_language == "typescript":
+        return _typescript_variant(integration_test_generation_instructions("javascript", test_mode))
 
     if target_language == "javascript":
         return """

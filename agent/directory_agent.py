@@ -601,8 +601,8 @@ class DirectoryAgent:
                         1. Identify the main purpose of this directory and its contents, based on the input data provided. Consider the summaries of child directories, file-level summaries, and any relevant code snippets to inform your understanding.
                         2. Identify any smaller responsibilities that this directory handles.
                         3. Use the language server context as supplemental structural evidence.
-                            It can help identify classes, functions, definitions, references,
-                            and relationships between symbols.
+                            It lists each file's classes, functions and other symbols with
+                            their signatures.
 
                             Do not assume that every listed reference represents an actual
                             runtime dependency or execution path.

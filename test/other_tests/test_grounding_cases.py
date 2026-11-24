@@ -12,33 +12,20 @@ Python-only module that cmpt-496 has.
 - Python tests: unchanged, except that the two declaration-collector tests use
   the current collector and its field names (classes, module_functions; they
   were types, functions).
-- The test of the removed language dispatcher (collect_source_declarations
-  returning None for unsupported languages) is dropped; that behaviour is
-  covered by the two "skips_unsupported_language" tests below.
-- JavaScript tests: kept with their assertions, marked xfail(strict=True)
-  because JavaScript grounding is not implemented. They start failing (XPASS)
-  the day it is, so they can be switched on.
+- JavaScript tests: unchanged. JavaScript grounding was restored for audit
+  item M13 (they were strict expected failures until then).
+- The test of the language dispatcher returning None for unsupported
+  languages is restored too, since the dispatcher is back.
 """
 
 from types import SimpleNamespace
 
-import pytest
-
 from agent.file_summary_grounding import (
     collect_python_declarations,
+    collect_source_declarations,
     validate_file_summary_against_source,
     filter_business_rules_against_source,
 )
-
-JS_GROUNDING_NOT_IMPLEMENTED = pytest.mark.xfail(
-    strict=True,
-    reason="JavaScript grounding was reverted in ff87720; only Python source is grounded (audit item M13).",
-)
-
-
-def collect_source_declarations(source, language):
-    """The removed dispatcher, for the JavaScript tests: only Python is collected."""
-    return collect_python_declarations(source) if language == "python" else None
 
 
 # ---------------------------------------------------------
@@ -433,7 +420,6 @@ class Account:
 
     assert len(result.business_rules) == 1
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_classes_methods_and_functions():
     source = """
 function calculateTotal(items) {
@@ -473,7 +459,6 @@ class Account {
     assert "formatResult" in declarations.functions
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_detects_inherited_classes():
     source = """
 class BaseAccount {
@@ -492,7 +477,6 @@ class Account extends BaseAccount {
     assert "Account" in declarations.open_types
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_detects_syntax_errors():
     source = """
 class Account {
@@ -506,7 +490,6 @@ class Account {
     assert declarations.parse_error is True
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_file_summary_removes_invented_declarations():
     source = """
 class Account {
@@ -536,7 +519,6 @@ class Account {
     ]
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_business_rule_filter_removes_undeclared_method_calls():
     source = """
     class Account {
@@ -564,7 +546,6 @@ def test_javascript_business_rule_filter_removes_undeclared_method_calls():
 
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_nested_classes():
     source = """
 class AccountManager {
@@ -594,7 +575,6 @@ class AccountManager {
     }
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_business_rule_filter_keeps_dynamically_assigned_methods():
     source = """
 class Account {}
@@ -637,7 +617,6 @@ Account.create = function() {
     assert not any("Account.deposit()" in rule for rule in rules)
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_named_and_anonymous_class_expressions():
     source = """
 const Account = class {
@@ -669,7 +648,6 @@ const PaymentProcessor = class InternalProcessor {
     }
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_exported_declarations():
     source = """
     export function calculateTotal(items) {
@@ -699,7 +677,6 @@ def test_javascript_collector_finds_exported_declarations():
     assert declarations.types["PaymentProcessor"] == {"processPayment"}
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_async_declarations():
     source = """
     async function fetchAccount(id) {
@@ -730,7 +707,6 @@ def test_javascript_collector_finds_async_declarations():
     }
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_finds_getters_and_setters():
     source = """
     class Account {
@@ -765,7 +741,6 @@ def test_javascript_collector_finds_getters_and_setters():
 
 
 
-@JS_GROUNDING_NOT_IMPLEMENTED
 def test_javascript_collector_does_not_misclassify_object_methods():
     source = """
     const account = {
@@ -782,3 +757,7 @@ def test_javascript_collector_does_not_misclassify_object_methods():
 
     assert declarations.types == {}
     assert declarations.functions == set()
+
+
+def test_unsupported_language_returns_none():
+    assert collect_source_declarations("fn main() {}", "rust") is None

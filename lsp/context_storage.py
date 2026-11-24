@@ -31,7 +31,7 @@ from lsp.models import (
 logger = logging.getLogger(__name__)
 
 # 2: metadata records the project's source fingerprint (lsp/freshness.py).
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3  # 3: definitions and references carry their symbol (M2)
 
 
 class ContextStorageError(Exception):
