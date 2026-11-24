@@ -281,7 +281,7 @@ def _before_request(label, provider):
 
 
 @lru_cache(maxsize=None)
-def _retrying(base, label, provider=None):
+def _retrying(base, label):
     """
     A subclass of the given LangChain chat model that waits out rate limits
     and busy servers.
@@ -293,6 +293,7 @@ def _retrying(base, label, provider=None):
     Every attempt first takes a slot from the shared request limiter, so
     concurrent calls from all agents stay within the per-minute limit.
     """
+    provider = next((key for key, name in PROVIDER_NAMES.items() if name == label), None)
 
     def _generate(self, *args, **kwargs):
         attempt, waited = 0, 0.0
@@ -555,7 +556,7 @@ def build_chat_model(
     kwargs.update(llm_controls.thinking_kwargs(provider, config.model, stage))
 
     if retry:
-        model_class = _retrying(model_class, label, provider)
+        model_class = _retrying(model_class, label)
 
     # Always, including the key check: nothing reaches a provider unredacted.
     model_class = redacting(model_class)

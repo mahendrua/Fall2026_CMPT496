@@ -87,7 +87,7 @@ class FakeBase:
 
 def retrying(provider="openai"):
     base = type("Base", (FakeBase,), {"calls": 0, "error": None})
-    return llm._retrying.__wrapped__(base, "Test", provider)
+    return llm._retrying.__wrapped__(base, llm.PROVIDER_NAMES[provider])
 
 
 def test_a_daily_quota_error_stops_every_later_request():
