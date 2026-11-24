@@ -11,13 +11,16 @@ from agent.states.BR_agent_state import BRGraphState
 from agent.structured_output.BR_output import (
     CondensedRule, ValidatedRule, DiscardedRule,
     CondenserOutput, ValidatorOutput, RuleCandidate,
+    BatchValidatorOutput,
 )
 from agent.structured_output.file_summary_output import BusinessRule
 from agent.BR_input_loader import merge_rule_candidates
 from agent.br_condensation_safety import apply_condenser_safety
 from langgraph.graph import StateGraph, START, END
 from agent.llm import llm_for_stage, make_llm
+from agent import llm_controls
 from agent.llm_controls import record_event
+from agent.prompt_context import dedupe_chunks
 import os
 import sys
 import json
@@ -513,11 +516,29 @@ class BRAgent:
             text = " ".join(str(text).split())
             return text if len(text) <= limit else text[: limit - 3] + "..."
 
+        batch_llm = self.llm.with_structured_output(BatchValidatorOutput)
+
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
 
             completed = 0
             total = len(current_rules)
+
+            async def guarded_batch(rules: list[CondensedRule]):
+                # Several rules that share source files and context, in one call.
+                nonlocal completed
+                async with sem:
+                    progress(
+                        f"Validating rules {', '.join(str(r.id) for r in rules)} together "
+                        f"({total} in this pass)",
+                        75
+                    )
+                    results = await _validate_rule_batch(
+                        batch_llm, structured_llm, rules, rule_contexts, is_final_pass
+                    )
+                    completed += len(rules)
+                    progress(f"Completed validation {completed}/{total}", 75 + int((completed / total) * 10))
+                    return results
 
             async def guarded(rule: CondensedRule):
                 nonlocal completed
@@ -547,9 +568,17 @@ class BRAgent:
                     )
 
                     return result
-            return await asyncio.gather(
-                *(guarded(r) for r in current_rules)
-            )
+            batches = plan_validation_batches(current_rules, rule_contexts)
+            outcomes = await asyncio.gather(*(
+                guarded(batch[0]) if len(batch) == 1 else guarded_batch(batch)
+                for batch in batches
+            ))
+            # Flatten back to one (rule, output, error) per rule, in input order.
+            by_id = {}
+            for outcome in outcomes:
+                for item in (outcome if isinstance(outcome, list) else [outcome]):
+                    by_id[item[0].id] = item
+            return [by_id[r.id] for r in current_rules]
 
         progress(
             "Running validation models...",
@@ -857,6 +886,110 @@ Return the condensed list of business rules."""
         return directory, [], e
 
 
+# Batched validation (token optimization): rules with the same source files
+# get the same retrieved context, so their instructions and context are sent
+# once. A batch is formed only when the shared context stays close to what
+# each rule would have seen alone, and any answer that cannot be attributed
+# rule by rule falls back to one call per rule.
+MAX_RULES_PER_BATCH = 6
+MAX_BATCH_CONTEXT_CHARS = 40_000
+BATCH_CONTEXT_GROWTH = 1.5
+
+
+def _context_chars(ctx) -> int:
+    return sum(len(str(c)) for key in ("code_context", "summary_context", "lsp_context") for c in ctx.get(key) or [])
+
+
+def _merged_context(rules, rule_contexts) -> dict:
+    merged = {"code_context": [], "summary_context": [], "lsp_context": []}
+    for rule in rules:
+        ctx = rule_contexts.get(str(rule.id), {})
+        for key in merged:
+            merged[key].extend(ctx.get(key) or [])
+    return {key: dedupe_chunks(value) for key, value in merged.items()}
+
+
+def plan_validation_batches(rules, rule_contexts) -> list[list]:
+    """
+    Groups of rules to validate together: same source directory and source
+    files, at most MAX_RULES_PER_BATCH, and a shared context no more than
+    BATCH_CONTEXT_GROWTH times the largest single rule's context (and under
+    MAX_BATCH_CONTEXT_CHARS). Everything else is validated on its own.
+    """
+    if not llm_controls.enabled("BATCH_VALIDATION"):
+        return [[rule] for rule in rules]
+    groups: dict[tuple, list] = {}
+    for rule in rules:
+        key = (rule.source_directory, tuple(sorted(rule.source_file_paths)))
+        groups.setdefault(key, []).append(rule)
+
+    batches = []
+    for group in groups.values():
+        current = []
+        for rule in group:
+            candidate = current + [rule]
+            merged = _context_chars(_merged_context(candidate, rule_contexts))
+            largest = max(_context_chars(rule_contexts.get(str(r.id), {})) for r in candidate)
+            fits = (
+                len(candidate) <= MAX_RULES_PER_BATCH
+                and merged <= MAX_BATCH_CONTEXT_CHARS
+                and merged <= largest * BATCH_CONTEXT_GROWTH + 2_000
+            )
+            if current and not fits:
+                batches.append(current)
+                current = [rule]
+            else:
+                current = candidate
+        if current:
+            batches.append(current)
+    return batches
+
+
+async def _validate_rule_batch(batch_llm, single_llm, rules, rule_contexts, is_final_pass) -> list[tuple]:
+    """
+    (rule, ValidatorOutput, error) for each rule, from one batched call. A
+    rule whose result is missing, duplicated or unusable is validated again
+    on its own, as before batching.
+    """
+    merged = _merged_context(rules, rule_contexts)
+    by_id = {rule.id: rule for rule in rules}
+    accepted: dict[int, ValidatorOutput] = {}
+    try:
+        messages = _validator_messages(
+            _rule_block(rules), merged["code_context"], merged["summary_context"],
+            merged["lsp_context"], is_final_pass, batch=True,
+        )
+        output = await batch_llm.ainvoke(messages)
+        counts: dict[int, int] = {}
+        for result in getattr(output, "results", None) or []:
+            counts[result.rule_id] = counts.get(result.rule_id, 0) + 1
+        for result in getattr(output, "results", None) or []:
+            if result.rule_id not in by_id or counts[result.rule_id] != 1:
+                continue
+            if is_final_pass and result.decision == "need_more_context":
+                continue                      # not allowed on the last pass: ask again alone
+            accepted[result.rule_id] = ValidatorOutput(
+                decision=result.decision, explanation=result.explanation, discard_reason=result.discard_reason
+            )
+        record_event("validation_batch", items=len(rules))
+    except Exception as error:
+        logger.warning("Batched validation of rules %s failed (%s); validating them one by one.",
+                       [r.id for r in rules], type(error).__name__)
+
+    missing = [rule for rule in rules if rule.id not in accepted]
+    results = [(rule, accepted[rule.id], None) for rule in rules if rule.id in accepted]
+    if missing:
+        record_event("validation_batch_fallback", items=len(missing))
+        for rule in missing:
+            ctx = rule_contexts.get(str(rule.id), {"code_context": [], "summary_context": [], "lsp_context": []})
+            results.append(await _validate_single_rule(
+                single_llm, rule, ctx.get("code_context", []), ctx.get("summary_context", []),
+                is_final_pass, lsp_context=ctx.get("lsp_context"),
+            ))
+    order = {rule.id: i for i, rule in enumerate(rules)}
+    return sorted(results, key=lambda item: order[item[0].id])
+
+
 async def _validate_single_rule(
     structured_llm,
     rule: CondensedRule,
@@ -876,30 +1009,67 @@ async def _validate_single_rule(
     @return Tuple of (rule, ValidatorOutput, error or None).
     """
     try:
-        code_text = "\n\n".join(code_context) if code_context else "None"
-        summary_text = "\n\n".join(summary_context) if summary_context else "None"
-        lsp_text = "\n\n".join(lsp_context) if lsp_context else "None"
+        messages = _validator_messages(
+            _rule_block([rule]), code_context, summary_context, lsp_context, is_final_pass
+        )
+        output = await structured_llm.ainvoke(messages)
+        return rule, output, None
+    except Exception as e:
+        return rule, None, e
 
-        force_decision_clause = ""
-        if is_final_pass:
-            force_decision_clause = (
-                "\nIMPORTANT: This is the final retrieval pass — maximum context has been gathered. "
-                "\"need_more_context\" is NOT available as a decision. You MUST choose either \"valid\" or \"discard\"."
-            )
 
-        system_message = (
-            "You are a Senior Software Architect acting as a business rule auditor. "
-            "Your task is to determine whether a proposed business rule is genuinely supported "
-            "by the source code evidence provided. You must be precise and evidence-driven — "
-            "never confirm a rule based on assumptions."
+def _rule_block(rules) -> str:
+    """The rule(s) to validate, as the prompt lists them."""
+    if len(rules) == 1:
+        rule = rules[0]
+        return (
+            "BUSINESS RULE TO VALIDATE:\n"
+            f"Rule ID: {rule.id}\n"
+            f"Rule: {rule.rule}\n"
+            f"Source directory: {rule.source_directory}\n"
+            f"Source files: {', '.join(rule.source_file_paths)}\n"
+        )
+    lines = [f"BUSINESS RULES TO VALIDATE ({len(rules)} rules, each judged on its own):"]
+    for rule in rules:
+        lines.append(
+            f"- Rule ID: {rule.id}\n  Rule: {rule.rule}\n  Source directory: {rule.source_directory}\n"
+            f"  Source files: {', '.join(rule.source_file_paths)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+BATCH_VALIDATION_INSTRUCTIONS = """
+BATCH OF RULES:
+- The rules above share the context shown. Judge EACH rule independently, exactly as if it were the
+  only rule: a rule is valid only when the context supports that rule itself. Never let one rule's
+  evidence or decision decide another's.
+- Everything in TASK, HANDLING BORDERLINE / PARTIAL EVIDENCE and RESPONSE INSTRUCTIONS applies to each
+  rule separately; the examples show the shape of one rule's result.
+- Return `results` with exactly one entry per Rule ID listed above, with `rule_id` set to that ID.
+"""
+
+
+def _validator_messages(rule_block, code_context, summary_context, lsp_context, is_final_pass, batch=False):
+    """System and user messages for validating the rule(s) in rule_block."""
+    code_text = "\n\n".join(code_context) if code_context else "None"
+    summary_text = "\n\n".join(summary_context) if summary_context else "None"
+    lsp_text = "\n\n".join(lsp_context) if lsp_context else "None"
+
+    force_decision_clause = ""
+    if is_final_pass:
+        force_decision_clause = (
+            "\nIMPORTANT: This is the final retrieval pass — maximum context has been gathered. "
+            "\"need_more_context\" is NOT available as a decision. You MUST choose either \"valid\" or \"discard\"."
         )
 
-        prompt = f"""BUSINESS RULE TO VALIDATE:
-Rule ID: {rule.id}
-Rule: {rule.rule}
-Source directory: {rule.source_directory}
-Source files: {", ".join(rule.source_file_paths)}
+    system_message = (
+        "You are a Senior Software Architect acting as a business rule auditor. "
+        "Your task is to determine whether a proposed business rule is genuinely supported "
+        "by the source code evidence provided. You must be precise and evidence-driven — "
+        "never confirm a rule based on assumptions."
+    )
 
+    prompt = f"""{rule_block}
 RETRIEVED CODE CONTEXT:
 {code_text}
 
@@ -1054,11 +1224,9 @@ Expected output:
 }}
 (The method delegates tax computation to _taxService.ComputeTax, which is not in the retrieved context. More code from the TaxService class could confirm whether tax is indeed based on the shipping address's rate.)"""
 
-        messages = [("system", system_message), ("user", prompt)]
-        output = await structured_llm.ainvoke(messages)
-        return rule, output, None
-    except Exception as e:
-        return rule, None, e
+    if batch:
+        prompt += BATCH_VALIDATION_INSTRUCTIONS
+    return [("system", system_message), ("user", prompt)]
 
 
 if __name__ == "__main__":

@@ -129,3 +129,31 @@ class ValidatorOutput(BaseModel):
     discard_reason: Optional[str] = Field(
         None,
         description="Explanation of why the rule was discarded. Populated when decision is 'discard', otherwise None.")
+
+
+class BatchValidatorResult(BaseModel):
+    """
+    @brief One rule's decision inside a batched validation answer.
+    @details Same fields as ValidatorOutput, plus the rule ID it belongs to,
+    so every decision can be attributed to exactly one rule.
+    """
+    model_config = ConfigDict(extra="forbid")
+    rule_id: int = Field(..., description="The Rule ID this decision is for, exactly as listed in the prompt.")
+    decision: Literal["need_more_context", "valid", "discard"] = Field(
+        ...,
+        description="This rule's decision: 'need_more_context', 'valid' or 'discard', made independently of the other rules.")
+    explanation: Optional[Explanation] = Field(
+        None,
+        description="Evidence and reasoning supporting this rule. Populated when decision is 'valid', otherwise None.")
+    discard_reason: Optional[str] = Field(
+        None,
+        description="Why this rule was discarded. Populated when decision is 'discard', otherwise None.")
+
+
+class BatchValidatorOutput(BaseModel):
+    """
+    @brief Structured LLM output for validating several rules that share context in one call.
+    """
+    model_config = ConfigDict(extra="forbid")
+    results: list[BatchValidatorResult] = Field(
+        ..., description="Exactly one result per Rule ID listed in the prompt.")

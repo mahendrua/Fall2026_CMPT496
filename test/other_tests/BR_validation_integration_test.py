@@ -9,6 +9,7 @@ fakes, so no AI calls or databases are used. Fake responses are deterministic.
 
 import sys
 import json
+import re
 from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -22,6 +23,7 @@ from agent.BR_input_loader import load_rule_candidates, merge_rule_candidates
 from agent.structured_output.BR_output import (
     RuleCandidate, CondenserOutput, CondenserRuleOutput, ValidatorOutput, Explanation,
     ValidatedRule as BRValidatedRule, DiscardedRule,
+    BatchValidatorOutput, BatchValidatorResult,
 )
 from agent.structured_output.UT_output import ValidatedRule as UTValidatedRule
 from agent.structured_output.file_summary_output import BusinessRule
@@ -65,6 +67,16 @@ class FakeStructuredLLM:
             if isinstance(reply, Exception):
                 raise reply
             return reply
+        if self.schema is BatchValidatorOutput:
+            # Several rules in one call (batched validation): one decision each.
+            results = []
+            for rule_id, rule_text in re.findall(r"- Rule ID: (\d+)\n  Rule: ([^\n]*)", prompt):
+                self.llm.validated_texts.append(rule_text)
+                reply = self.llm.decide(rule_text)
+                if isinstance(reply, Exception):
+                    raise reply
+                results.append(BatchValidatorResult(rule_id=int(rule_id), **reply.model_dump()))
+            return BatchValidatorOutput(results=results)
         rule_text = prompt.split("\nRule: ", 1)[1].split("\n", 1)[0]
         self.llm.validated_texts.append(rule_text)
         reply = self.llm.decide(rule_text)
