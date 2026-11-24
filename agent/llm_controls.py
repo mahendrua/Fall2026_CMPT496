@@ -44,7 +44,6 @@ OFF_VALUES = {"0", "off", "false", "no"}
 
 # Each optimization and what turning it off restores.
 OPTIMIZATIONS = {
-    "SKIP_CONDENSER": "the condenser call is skipped for groups with fewer than two rules",
     "GROUPING_EVIDENCE": "integration-test grouping gets evidence file names, not full explanations",
     "BATCH_VALIDATION": "business rules from the same source files are validated in one call",
     "BATCH_UNIT_TESTS": "unit tests for rules from the same source files are generated in one call",
