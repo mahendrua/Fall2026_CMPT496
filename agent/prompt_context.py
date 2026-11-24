@@ -66,3 +66,45 @@ def dedupe_chunks(chunks) -> list:
         seen.add(key)
         kept.append(chunk)
     return kept
+
+
+def context_chars(ctx: dict, keys=("code_context", "summary_context", "lsp_context", "web_context")) -> int:
+    return sum(len(str(c)) for key in keys for c in (ctx or {}).get(key) or [])
+
+
+def merged_context(contexts: list[dict], keys=("code_context", "summary_context", "lsp_context", "web_context")) -> dict:
+    """The union of several items' contexts, in first-seen order, repeats removed."""
+    merged = {key: [] for key in keys}
+    for ctx in contexts:
+        for key in keys:
+            merged[key].extend((ctx or {}).get(key) or [])
+    return {key: dedupe_chunks(value) for key, value in merged.items()}
+
+
+def plan_batches(items, key_of, context_of, *, max_items, max_chars, growth=1.5):
+    """
+    Groups of items (rules) that may share one request: same key (source
+    directory, files, mode), at most max_items, and a merged context no
+    larger than `growth` times the largest single item's context (and under
+    max_chars), so batching never shows a rule much more than it would see
+    alone. Order within a group follows the input.
+    """
+    groups: dict = {}
+    for item in items:
+        groups.setdefault(key_of(item), []).append(item)
+    batches = []
+    for group in groups.values():
+        current = []
+        for item in group:
+            candidate = current + [item]
+            merged = context_chars(merged_context([context_of(i) for i in candidate]))
+            largest = max(context_chars(context_of(i)) for i in candidate)
+            fits = len(candidate) <= max_items and merged <= max_chars and merged <= largest * growth + 2_000
+            if current and not fits:
+                batches.append(current)
+                current = [item]
+            else:
+                current = candidate
+        if current:
+            batches.append(current)
+    return batches

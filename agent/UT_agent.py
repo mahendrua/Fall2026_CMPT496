@@ -24,9 +24,14 @@ from lsp.context import CodebaseContext
 from lsp.retriever import retrieve_lsp_context
 
 from agent.llm import llm_for_stage, make_llm
-from agent.prompt_context import generation_explanation
+from agent import llm_controls
+from agent.llm_controls import record_event
+from agent.prompt_context import generation_explanation, merged_context, plan_batches
 from agent.states.UT_agent_state import UTGraphState
-from agent.structured_output.UT_output import UnitTest, ValidatedRule, CorrectorOutput, WebQueries, MultiRetrievalOutput
+from agent.structured_output.UT_output import (
+    UnitTest, ValidatedRule, CorrectorOutput, WebQueries, MultiRetrievalOutput,
+    BatchUnitTests, GeneratedUnitTest,
+)
 from agent import adaptive_rag
 from agent.test_harness import (
     MAX_TEST_OUTPUT_TOKENS,
@@ -87,6 +92,9 @@ from agent.kotlin_test_harness import (
 )
 
 MAX_CONCURRENCY = 10
+# Batched unit-test generation (token optimization).
+MAX_TESTS_PER_BATCH = 4
+MAX_BATCH_CONTEXT_CHARS = 40_000
 DEFAULT_CODEBASE_K = 15
 DEFAULT_FILE_SUMMARY_K = 5
 MAX_CODEBASE_K = 30
@@ -622,31 +630,83 @@ class UTAgent:
 
         rule_contexts = state.get("rule_contexts", {})
         target_language = state["target_language"]
-        structured_llm = self.llm.with_structured_output(UnitTest)
+        # The model writes only the imports and the test; the rule's ID, text
+        # and files are already known (token optimization LEAN_TEST_OUTPUT).
+        output_schema = GeneratedUnitTest if llm_controls.enabled("LEAN_TEST_OUTPUT") else UnitTest
+        structured_llm = self.llm.with_structured_output(output_schema)
+        batch_llm = self.llm.with_structured_output(BatchUnitTests)
+
+        def mode_for(rule):
+            if target_language == "python":
+                return trusted_python_test_mode(rule.source_file_paths, state.get("codebase_path"))
+            return "function"
+
+        def context_for(rule):
+            return rule_contexts.get(str(rule.id), {"code_context": [], "summary_context": []})
+
+        async def single(rule):
+            ctx = context_for(rule)
+            return await _generate_single_test(
+                structured_llm, rule, ctx["code_context"], ctx["summary_context"], target_language,
+                mode_for(rule), state.get("codebase_path"),
+                lsp_context=ctx.get("lsp_context"), web_context=ctx.get("web_context"),
+            )
+
+        async def generate_batch(rules):
+            """Tests for rules that share source files and context, in one call; per-rule fallback."""
+            merged = merged_context([context_for(r) for r in rules])
+            by_id = {rule.id: rule for rule in rules}
+            accepted = {}
+            try:
+                messages = _unit_test_messages(
+                    rules, merged["code_context"], merged["summary_context"], target_language,
+                    mode_for(rules[0]), state.get("codebase_path"),
+                    lsp_context=merged["lsp_context"], web_context=merged["web_context"], batch=True,
+                )
+                output = await batch_llm.ainvoke(messages)
+                tests = getattr(output, "tests", None) or []
+                counts = {}
+                for item in tests:
+                    counts[item.rule_id] = counts.get(item.rule_id, 0) + 1
+                for item in tests:
+                    if item.rule_id in by_id and counts[item.rule_id] == 1 and item.unit_test.strip():
+                        accepted[item.rule_id] = GeneratedUnitTest(imports=item.imports, unit_test=item.unit_test)
+                record_event("unit_test_batch", items=len(rules))
+            except Exception as error:
+                logger.warning("Batched unit-test generation for rules %s failed (%s); generating them one by one.",
+                               [r.id for r in rules], type(error).__name__)
+            results = [(rule, accepted[rule.id], None) for rule in rules if rule.id in accepted]
+            missing = [rule for rule in rules if rule.id not in accepted]
+            if missing:
+                record_event("unit_test_batch_fallback", items=len(missing))
+                for rule in missing:
+                    results.append(await single(rule))
+            return results
 
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
-            async def guarded(rule: ValidatedRule):
+
+            async def guarded(rules):
                 async with sem:
-                    ctx = rule_contexts.get(str(rule.id), {"code_context": [], "summary_context": []})
-                    test_mode = "function"
-                    if target_language == "python":
-                        test_mode = trusted_python_test_mode(
-                            rule.source_file_paths,
-                            state.get("codebase_path"),
-                        )
-                    return await _generate_single_test(
-                        structured_llm,
-                        rule,
-                        ctx["code_context"],
-                        ctx["summary_context"],
-                        target_language,
-                        test_mode,
-                        state.get("codebase_path"),
-                        lsp_context=ctx.get("lsp_context"),
-                        web_context=ctx.get("web_context"),
-                    )
-            return await asyncio.gather(*(guarded(r) for r in validated_rules))
+                    if len(rules) == 1:
+                        return [await single(rules[0])]
+                    return await generate_batch(rules)
+
+            if llm_controls.enabled("BATCH_UNIT_TESTS"):
+                batches = plan_batches(
+                    validated_rules,
+                    key_of=lambda r: (r.source_directory, tuple(sorted(r.source_file_paths)), mode_for(r)),
+                    context_of=context_for,
+                    max_items=MAX_TESTS_PER_BATCH,
+                    max_chars=MAX_BATCH_CONTEXT_CHARS,
+                )
+            else:
+                batches = [[rule] for rule in validated_rules]
+            outcomes = await asyncio.gather(*(guarded(batch) for batch in batches))
+            by_id = {item[0].id: item for outcome in outcomes for item in outcome}
+            # One (rule, output, error) per rule, in the original order.
+            return [by_id[rule.id] for rule in validated_rules]
+
         start_time = time.perf_counter()
         results = self._loop.run_until_complete(run_batch())
         self.llm_call_time += time.perf_counter() - start_time
@@ -1211,9 +1271,43 @@ async def _grade_single_context(structured_llm, rule, code_context, summary_cont
     except Exception as e:
         return rule, None, e
 
-async def _generate_single_test(
-    structured_llm,
-    rule: ValidatedRule,
+TASK_TWO = "2. Generate exactly one realistic, structurally sound, executable unit test."
+ONE_TEST_RULE = "- **ONE TEST ONLY:** `unit_test` must contain exactly one test, in the form the FRAMEWORK-SPECIFIC RULES above require for the target language. Do not add further tests. If the rule has several conditions, pick the single most important one."
+
+_UT_BATCH_SYSTEM = (
+    "You are a Senior Software Architect and expert Automated Test Engineer. "
+    "Your sole objective is to output, for EACH business rule listed, exactly one syntactically flawless, "
+    "concrete unit test method and its corresponding imports, based strictly on that rule and the "
+    "codebase architecture contexts provided."
+)
+_UT_BATCH_TASK_TWO = (
+    "2. For EACH business rule listed, generate exactly one realistic, structurally sound, executable unit "
+    "test of that rule. The tests are run and judged separately, so each must stand on its own."
+)
+_UT_BATCH_ONE_TEST = (
+    "- **ONE TEST PER RULE:** each entry's `unit_test` must contain exactly one test of its own rule, in the "
+    "form the FRAMEWORK-SPECIFIC RULES above require for the target language. If a rule has several "
+    "conditions, pick its single most important one. Never combine rules in one test."
+)
+_UT_BATCH_RETURN = """
+### [BATCH OUTPUT]
+- Return `tests` with exactly one entry per business rule ID listed above, with `rule_id` set to that ID.
+- Each entry has its own `imports` and `unit_test`; give every test a distinct name.
+"""
+
+
+def _batch_rule_section(rules) -> str:
+    lines = [f"            #### BUSINESS RULES TO TEST ({len(rules)} rules, one test each):"]
+    for rule in rules:
+        lines.append(f"            - ID: {rule.id}")
+        lines.append(f"              RULE STATEMENT: {rule.rule}")
+        lines.append(f"              TARGET DIRECTORY: {rule.source_directory}")
+        lines.append(f"              EXPLANATION FOR VALIDATION: {generation_explanation(rule.explanation)}")
+    return "\n".join(lines) + "\n"
+
+
+def _unit_test_messages(
+    rules,
     code_context: list[str],
     summary_context: list[str],
     target_language: str,
@@ -1221,8 +1315,12 @@ async def _generate_single_test(
     codebase_path: str | None = None,
     lsp_context: list[str] | None = None,
     web_context: list[str] | None = None,
-) -> tuple:
-    try:
+    batch: bool = False,
+):
+    """System and user messages for one rule, or (batch=True) several rules sharing context."""
+    rule = rules[0]
+    source_paths = sorted({path for r in rules for path in r.source_file_paths})
+    if True:
         code_text, summary_text = generation_context_texts(
             target_language,
             code_context,
@@ -1236,17 +1334,31 @@ async def _generate_single_test(
         relative_sources = []
         if target_language == "python" and test_mode == "script":
             relative_sources = trusted_script_source_paths(
-                rule.source_file_paths,
+                source_paths,
                 codebase_path,
             )
         lsp_text = "\n\n".join(lsp_context or [])
         web_text = "\n\n".join(web_context) if web_context else "NO WEB CONTEXT"
 
-        system_message = (
+        system_message = _UT_BATCH_SYSTEM if batch else (
             "You are a Senior Software Architect and expert Automated Test Engineer. "
             "Your sole objective is to output exactly one syntactically flawless, concrete unit test method and its corresponding imports"
             "based strictly on an extracted business rule and the corresponding codebase architecture contexts provided."
         )
+        if batch:
+            rule_section = _batch_rule_section(rules)
+            task_two = _UT_BATCH_TASK_TWO
+            one_test_rule = _UT_BATCH_ONE_TEST
+        else:
+            rule_section = (
+                "            #### BUSINESS RULE TO TEST:\n"
+                f"            - ID: {rule.id}\n"
+                f"            - RULE STATEMENT: {rule.rule}\n"
+                f"            - TARGET DIRECTORY: {rule.source_directory}\n"
+                f"            - EXPLANATION FOR VALIDATION: {generation_explanation(rule.explanation)}\n"
+            )
+            task_two = TASK_TWO
+            one_test_rule = ONE_TEST_RULE
 
         prompt = f"""
 
@@ -1262,12 +1374,7 @@ async def _generate_single_test(
             #### FRAMEWORK-SPECIFIC RULES
             {framework_instructions}
 
-            #### BUSINESS RULE TO TEST:
-            - ID: {rule.id}
-            - RULE STATEMENT: {rule.rule}
-            - TARGET DIRECTORY: {rule.source_directory}
-            - EXPLANATION FOR VALIDATION: {generation_explanation(rule.explanation)}
-
+{rule_section}
             #### RETRIEVED SOURCE CODE CONTEXT:
             {code_text}
 
@@ -1283,14 +1390,14 @@ async def _generate_single_test(
 ### [REQUIRED TASK]
 ---
 1. Analyze the provided Source Code, File Summaries, and LSP Context to locate how the business rule is systematically enforced.
-2. Generate exactly one realistic, structurally sound, executable unit test.
+{task_two}
 3. Generate the full import code statements required for the unit test to function. 
 4. Match the exact programming language, naming conventions, and recommended testing framework for that language (Example: Xunit for C#, pytest for Python).
 
 ### [STRICT EXECUTION CONSTRAINTS - DO NOT VIOLATE]
 ---
 - **FULL IMPORTS:** The import statement must be full and complete and with correct syntax in the target programming language. (Example: C# statement = using **import**;) (Example: JavaScript statement = import **import**;)
-- **ONE TEST ONLY:** `unit_test` must contain exactly one test, in the form the FRAMEWORK-SPECIFIC RULES above require for the target language. Do not add further tests. If the rule has several conditions, pick the single most important one.
+{one_test_rule}
 - **IMPORTS STRUCTURE:** Return any required import/using statements in the structured output field `imports` as an array of strings (one statement per entry). Do not include import lines inside the `unit_test` field; `unit_test` must contain only the test code.
 - **NO DUPLICATION:** Create a completely unique method name that describes this rule. Do not copy an existing test title.
 - **NO INVENTIONS:** Do not hallucinate or invent helper classes, mock interfaces, or functions that are absent from the provided context. Use the exact signatures present.
@@ -1304,7 +1411,27 @@ async def _generate_single_test(
             *Note: If context is scarce, construct the most precise, narrow unit test possible based purely on the available evidence without making external assumptions or inventing anything.*
         """
 
-        messages = [("system", system_message), ("user", prompt)]
+        if batch:
+            prompt += _UT_BATCH_RETURN
+        return [("system", system_message), ("user", prompt)]
+
+
+async def _generate_single_test(
+    structured_llm,
+    rule: ValidatedRule,
+    code_context: list[str],
+    summary_context: list[str],
+    target_language: str,
+    test_mode: str = "function",
+    codebase_path: str | None = None,
+    lsp_context: list[str] | None = None,
+    web_context: list[str] | None = None,
+) -> tuple:
+    try:
+        messages = _unit_test_messages(
+            [rule], code_context, summary_context, target_language, test_mode,
+            codebase_path, lsp_context=lsp_context, web_context=web_context,
+        )
         output = await structured_llm.ainvoke(messages)
         return rule, output, None
     except Exception as e:

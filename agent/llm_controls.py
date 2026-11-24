@@ -53,6 +53,7 @@ OPTIMIZATIONS = {
     "PARSER_STRUCTURE": "file-summary signatures and UML come from the parser where it is reliable",
     "DEDUPE_CONTEXT": "identical retrieved chunks are sent once per prompt",
     "TRIM_EXPLANATIONS": "downstream prompts get validation evidence, not the full reasoning",
+    "LEAN_TEST_OUTPUT": "test generation returns only imports and test code, not the rule's known fields",
 }
 
 DEFAULT_RPM = {"google": 10}

@@ -91,3 +91,28 @@ class CorrectorOutput(BaseModel):
 
 class WebQueries(BaseModel):
     queries: list[str] = Field(description="1-3 concise web search queries.")
+
+class GeneratedUnitTest(BaseModel):
+    """
+    @brief What the model writes for one unit test.
+    @details The rule's ID, text, directory and files are already known, so
+    the model is not asked to repeat them; UnitTest is assembled from this
+    and the rule.
+    """
+    model_config = ConfigDict(extra="forbid")
+    imports: list[str] = Field(default_factory=list, description="List of import statements required for the unit test (one per list item), in the correct syntax for the target language.")
+    unit_test: str = Field(..., description="The unit test for the business rule, without its imports.")
+
+
+class BatchGeneratedUnitTest(BaseModel):
+    """@brief One rule's test inside a batched generation answer."""
+    model_config = ConfigDict(extra="forbid")
+    rule_id: int = Field(..., description="The business rule ID this test is for, exactly as listed in the prompt.")
+    imports: list[str] = Field(default_factory=list, description="List of import statements required for this unit test (one per list item), in the correct syntax for the target language.")
+    unit_test: str = Field(..., description="The unit test for this rule, without its imports.")
+
+
+class BatchUnitTests(BaseModel):
+    """@brief Unit tests for several rules that share context, from one call."""
+    model_config = ConfigDict(extra="forbid")
+    tests: list[BatchGeneratedUnitTest] = Field(..., description="Exactly one test per business rule ID listed in the prompt.")
