@@ -8,11 +8,13 @@ import logging
 logger = logging.getLogger(__name__)
 from agent.states.IT_agent_state import ITGraphState
 from agent.structured_output.IT_output import (
-    ValidatedRule, IntegrationTest, WorkflowGroup, WorkflowGroups, CorrectorOutput, WebQueries, MultiRetrievalOutput
+    ValidatedRule, IntegrationTest, WorkflowGroup, WorkflowGroups, CorrectorOutput, WebQueries, MultiRetrievalOutput,
+    GeneratedIntegrationTest,
 )
 from agent import adaptive_rag
 from langgraph.graph import StateGraph, START, END
 from agent.llm import llm_for_stage, make_llm
+from agent import llm_controls
 from agent.prompt_context import generation_explanation, grouping_explanation
 import os
 import sys
@@ -838,7 +840,10 @@ class ITAgent:
         
         workflow_contexts = state.get("workflow_contexts", {})  
         
-        structured_llm = self.llm.with_structured_output(IntegrationTest)
+        # Only imports and the test: the workflow's own fields are known (LEAN_TEST_OUTPUT).
+        structured_llm = self.llm.with_structured_output(
+            GeneratedIntegrationTest if llm_controls.enabled("LEAN_TEST_OUTPUT") else IntegrationTest
+        )
 
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)

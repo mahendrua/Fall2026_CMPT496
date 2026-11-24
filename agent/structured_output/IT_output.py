@@ -88,3 +88,15 @@ class MultiRetrievalOutput(BaseModel):
     sufficient: bool = Field(description="True if the retrieved context is enough to write the unit test")
     missing: str = Field(description="What is still missing, or an empty string")
     queries: list[str] = Field(description="Short follow-up search queries, one per missing piece; empty if sufficient")
+
+
+class GeneratedIntegrationTest(BaseModel):
+    """
+    @brief What the model writes for one integration test.
+    @details The workflow's name, description, rule IDs and source files are
+    already known, so the model is not asked to repeat them; IntegrationTest
+    is assembled from this and the workflow (and cleans the imports).
+    """
+    model_config = ConfigDict(extra="forbid")
+    imports: list[str] = Field(default_factory=list, description="Import statements the test needs, one per entry.")
+    integration_test: str = Field(..., description="Executable integration test method for the workflow.")

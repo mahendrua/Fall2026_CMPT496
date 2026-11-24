@@ -137,3 +137,16 @@ def test_python_script_and_function_modes_are_never_mixed_in_one_batch(monkeypat
     llm = LLM()
     generate(llm, [rule(1, files=("f.py",)), rule(2, files=("s.py",))], language="python")
     assert llm.batch_prompts == [] and sorted(llm.single_ids) == [1, 2]
+
+
+def test_integration_tests_use_the_lean_schema_too():
+    from agent.structured_output.IT_output import GeneratedIntegrationTest, IntegrationTest
+
+    assert set(GeneratedIntegrationTest.model_fields) == {"imports", "integration_test"}
+    assert {"workflow_name", "workflow_description", "rule_ids", "source_file_paths"} <= set(IntegrationTest.model_fields)
+    text = (REPO / "agent" / "IT_agent.py").read_text(encoding="utf-8")
+    assert 'GeneratedIntegrationTest if llm_controls.enabled("LEAN_TEST_OUTPUT") else IntegrationTest' in text
+    # The workflow's own fields come from the workflow, and imports are still cleaned.
+    built = IntegrationTest(workflow_name="W", workflow_description="d", rule_ids=[1], source_file_paths=["a.py"],
+                            imports=["using System;", " "], integration_test="t")
+    assert built.imports == ["System"]
