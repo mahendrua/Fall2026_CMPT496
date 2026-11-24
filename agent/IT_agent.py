@@ -12,7 +12,7 @@ from agent.structured_output.IT_output import (
 )
 from agent import adaptive_rag
 from langgraph.graph import StateGraph, START, END
-from agent.llm import make_llm
+from agent.llm import llm_for_stage, make_llm
 from agent.prompt_context import generation_explanation, grouping_explanation
 import os
 import sys
@@ -332,7 +332,7 @@ class ITAgent:
         if not validated_rules:
             raise ValueError("No validated business rules provided.")
 
-        structured_llm = self.llm.with_structured_output(WorkflowGroups)
+        structured_llm = llm_for_stage(self.llm, "workflow_grouper").with_structured_output(WorkflowGroups)
         rules_text = ""
 
         for rule in validated_rules:
@@ -643,7 +643,7 @@ class ITAgent:
     def corrective_node(self, state: ITGraphState) -> ITGraphState:
         progress("Grading retrieved context...", 52)
         workflow_contexts = state.get("workflow_contexts", {})
-        structured_llm = self.llm.with_structured_output(CorrectorOutput)
+        structured_llm = llm_for_stage(self.llm, "corrective_grading").with_structured_output(CorrectorOutput)
 
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -683,7 +683,7 @@ class ITAgent:
             progress(message)
             return {"workflow_contexts": workflow_contexts}
 
-        query_llm = self.llm.with_structured_output(WebQueries)
+        query_llm = llm_for_stage(self.llm, "web_queries").with_structured_output(WebQueries)
         searched = added = 0
 
         for workflow in state.get("workflow_groups", []):

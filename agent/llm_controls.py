@@ -57,12 +57,13 @@ OPTIMIZATIONS = {
 
 DEFAULT_RPM = {"google": 10}
 
-# Stages whose task is extraction, condensing, grouping or classification.
-# Validation, test generation and repair keep the provider's default.
+# Stages whose task is comparing, grouping or classifying what is already
+# in front of the model. Everything that decides coverage or correctness
+# keeps the provider's default: file and directory summaries and the rules
+# extracted with them, rule validation, test generation and repair.
 LOW_THINKING_STAGES = frozenset({
     "condenser", "context_analyser", "judgement", "workflow_grouper",
     "adaptive_classification", "corrective_grading", "web_queries",
-    "file_summary", "directory_summary", "business_rules_extractor",
 })
 
 

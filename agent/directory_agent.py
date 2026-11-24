@@ -3,9 +3,11 @@ logger = logging.getLogger(__name__)
 from agent.states.directory_agent_state import DirectoryGraphState
 from agent.structured_output.directory_output import DirectoryOutput, ContextAnalysisOutput, JudgementOutput, BusinessRulesOutput
 from langgraph.graph import StateGraph, START, END
-from agent.llm import make_llm
+from agent import llm_controls
+from agent.llm import llm_for_stage, make_llm
+from agent.llm_controls import record_event
 from agent.file_summary_grounding import filter_directory_business_rules_against_source
-from agent.crawl_config import prune
+from agent.crawl_config import is_source_file, prune
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 import os
 import sys
@@ -90,6 +92,66 @@ def after_refinement(state):
     if state["refinement_attempts"] >= MAX_REFINEMENTS:
         return "business_rules_extractor"
     return "judgement"
+
+
+_ORIGINAL_ROOT_LENGTH = (
+    "- Purpose: multiple dense paragraphs covering the above five questions. Aim comprehensiveness over "
+    "conceiseness, but avoid unnecessary detail. Use concrete language and specific examples from the "
+    "provided context to support your statements.\n"
+    "- Responsibilities: a list of the major capability areas or domains the system owns (5-10 items), "
+    "named concisely."
+)
+
+
+def count_source_files(root) -> int:
+    """Source files the pipeline indexes under `root` (same rules as the crawlers)."""
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        prune(dirpath, dirnames)
+        count += sum(1 for name in filenames if is_source_file(name))
+    return count
+
+
+def root_summary_length_guidance(root) -> str:
+    """
+    How long the root summary should be. A two-file project does not need
+    the multi-paragraph synthesis a large codebase does; the five questions
+    are still answered, in proportion to the code there is.
+    """
+    if not llm_controls.enabled("DIRECTORY_SCALING"):
+        return _ORIGINAL_ROOT_LENGTH
+    try:
+        files = count_source_files(root)
+    except OSError:
+        return _ORIGINAL_ROOT_LENGTH
+    if files <= 5:
+        return (
+            f"- Purpose: one or two concise paragraphs (this codebase has {files} source file(s)) that still "
+            "answer the five questions above, in proportion to the code there is. Use concrete language and "
+            "specific examples from the provided context. Do not pad or repeat the file summaries.\n"
+            "- Responsibilities: the distinct capability areas the system owns (2-5 items), named concisely."
+        )
+    if files <= 25:
+        return (
+            f"- Purpose: two or three dense paragraphs (this codebase has {files} source files) covering the "
+            "five questions above. Use concrete language and specific examples from the provided context.\n"
+            "- Responsibilities: a list of the major capability areas or domains the system owns (3-8 items), "
+            "named concisely."
+        )
+    return _ORIGINAL_ROOT_LENGTH
+
+
+def retrieval_is_exhaustive(state) -> bool:
+    """True when the current retrieval depth already returns every indexed code chunk and summary."""
+    if not llm_controls.enabled("SKIP_CONTEXT_ANALYSIS"):
+        return False
+    try:
+        return (
+            state["codebase_k"] >= state["code_collection"].count()
+            and state["file_summary_k"] >= state["summary_collection"].count()
+        )
+    except Exception:
+        return False
 
 
 class DirectoryAgent:
@@ -459,7 +521,21 @@ class DirectoryAgent:
                 "file_summary_k": min(state["file_summary_k"] + 2, max_file_summary_k),
             }
 
-        structured_llm = self.llm.with_structured_output(ContextAnalysisOutput)
+        if retrieval_is_exhaustive(state):
+            # Every chunk in both collections was already retrieved, so a
+            # larger codebase_k / file_summary_k cannot add anything: the
+            # analyser's answer could only raise them to the cap and continue
+            # with this same context.
+            record_event("context_analysis_skipped", items=1)
+            progress("All indexed code and summaries are already in context.", 55)
+            return {
+                "sufficient_code_context": True,
+                "sufficient_summary_context": True,
+                "codebase_k": state["codebase_k"],
+                "file_summary_k": state["file_summary_k"],
+            }
+
+        structured_llm = llm_for_stage(self.llm, "context_analyser").with_structured_output(ContextAnalysisOutput)
 
         messages = [("system", f"""You are a Senior Software Architect. 
         You are deciding whether enough retrieval context has been gathered 
@@ -669,6 +745,7 @@ class DirectoryAgent:
             code_context = "\n\n".join(state["code_context"])
             lsp_directory_context = self._format_lsp_directory_context(state)
             
+            root_length_guidance = root_summary_length_guidance(state["directory_path"])
             system_message = f"""You are a principal software architect writing a comprehensive root-level codebase summary.
 
 Your audience includes technical leads, stakeholders, and new developers seeking to understand the entire system.
@@ -715,8 +792,7 @@ YOUR SUMMARY MUST ANSWER:
 5. What are the notable architectural patterns or constraints? (why is it structured this way?)
 
 RESPONSE SHAPE:
-- Purpose: multiple dense paragraphs covering the above five questions. Aim comprehensiveness over conceiseness, but avoid unnecessary detail. Use concrete language and specific examples from the provided context to support your statements.
-- Responsibilities: a list of the major capability areas or domains the system owns (5-10 items), named concisely.
+{root_length_guidance}
   Example good names: "Table formatting and rendering", "Column alignment and text wrapping", "Data source abstraction"
   Example bad names: "formatting", "utilities", "core logic"
 
@@ -1082,7 +1158,8 @@ Show how the parts connect and the overall shape of the system, not just what ea
             raise ValueError("No directory summary available for judgement.")
         
         # get context for judgement
-        structured_llm = self.llm.with_structured_output(JudgementOutput)
+        # Judging a summary against its context is a review task: low thinking.
+        structured_llm = llm_for_stage(self.llm, "judgement").with_structured_output(JudgementOutput)
         child_summaries = self._get_child_directory_summaries(current_directory, state["child_summaries"])
         formatted_child_summaries = self._format_child_summaries(child_summaries)
         summary_context = "\n\n".join(state.get("summary_context", []))

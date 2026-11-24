@@ -22,6 +22,7 @@ RAG does not search the web.
 
 import logging
 import re
+from agent.llm import llm_for_stage
 from dataclasses import dataclass, field
 
 from agent.structured_output.UT_output import AdaptiveDecision, AdaptiveDecisions
@@ -152,7 +153,7 @@ def classify(llm, kind: str, target_language: str, items: list[AdaptiveItem]) ->
     if not items:
         return decisions
 
-    structured_llm = llm.with_structured_output(AdaptiveDecisions)
+    structured_llm = llm_for_stage(llm, "adaptive_classification").with_structured_output(AdaptiveDecisions)
     expected = {item.id for item in items}
 
     for start in range(0, len(items), MAX_ITEMS_PER_CALL):

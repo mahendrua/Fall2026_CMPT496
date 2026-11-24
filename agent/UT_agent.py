@@ -23,7 +23,7 @@ from utils.output_redaction import sanitize_text, save_json, save_text
 from lsp.context import CodebaseContext
 from lsp.retriever import retrieve_lsp_context
 
-from agent.llm import make_llm
+from agent.llm import llm_for_stage, make_llm
 from agent.prompt_context import generation_explanation
 from agent.states.UT_agent_state import UTGraphState
 from agent.structured_output.UT_output import UnitTest, ValidatedRule, CorrectorOutput, WebQueries, MultiRetrievalOutput
@@ -503,7 +503,7 @@ class UTAgent:
     def corrective_node(self, state: UTGraphState) -> UTGraphState:
         progress("Grading retrieved context...", 52)
         rule_contexts = state.get("rule_contexts", {})
-        structured_llm = self.llm.with_structured_output(CorrectorOutput)
+        structured_llm = llm_for_stage(self.llm, "corrective_grading").with_structured_output(CorrectorOutput)
 
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -543,7 +543,7 @@ class UTAgent:
             progress(message)
             return {"rule_contexts": rule_contexts}
 
-        query_llm = self.llm.with_structured_output(WebQueries)
+        query_llm = llm_for_stage(self.llm, "web_queries").with_structured_output(WebQueries)
         searched = added = 0
 
         for rule in state.get("validated_rules", []):
