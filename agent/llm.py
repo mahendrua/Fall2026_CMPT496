@@ -24,7 +24,9 @@ import asyncio
 import random
 import re
 import sys
+import threading
 import time
+import weakref
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -575,10 +577,46 @@ def make_llm(max_output_tokens=None, stage=None):
     return build_chat_model(get_active_config(), max_output_tokens, stage=stage)
 
 
+# Stage models (e.g. low thinking) built for an agent's model, keyed by
+# id(base) and dropped when that model is garbage-collected.
+_STAGE_MODELS: dict[int, dict] = {}
+_STAGE_MODELS_LOCK = threading.Lock()
+
+
+def _forget_stage_models(key):
+    with _STAGE_MODELS_LOCK:
+        _STAGE_MODELS.pop(key, None)
+
+
+def _build_stage_model(base, extra):
+    """
+    A new model with the same settings as `base` plus `extra`, and its OWN
+    provider client.
+
+    Not base.model_copy(): that is a shallow copy sharing base's client, and
+    ChatGoogleGenerativeAI.__del__ closes its client, so when the copy was
+    garbage-collected it closed the agent's client too ("Cannot send a
+    request, as the client has been closed.").
+    """
+    settings = dict(
+        model=base.model,
+        api_key=base.google_api_key,
+        max_retries=base.max_retries,
+        max_output_tokens=base.max_output_tokens,
+        timeout=base.timeout,
+    )
+    return type(base)(**{key: value for key, value in settings.items() if value is not None}, **extra)
+
+
 def llm_for_stage(base, stage):
     """
-    `base`, or a copy of it with `stage`'s thinking level when the provider
-    and model support one. A model a test injected is returned unchanged.
+    `base`, or a model like it with `stage`'s thinking level when the
+    provider and model support one. A model a test injected is returned
+    unchanged.
+
+    The stage model is built once per base model and stage, has its own
+    client, and lives exactly as long as `base`: it is never a copy sharing
+    base's client, so neither can close the other's.
     """
     if type(base).__module__ != __name__:
         return base
@@ -586,10 +624,22 @@ def llm_for_stage(base, stage):
     extra = llm_controls.thinking_kwargs("google" if is_google else "", getattr(base, "model", ""), stage)
     if not extra:
         return base
-    try:
-        return base.model_copy(update=extra)
-    except Exception:
-        return base
+    key = id(base)
+    variant = tuple(sorted(extra.items()))
+    with _STAGE_MODELS_LOCK:
+        models = _STAGE_MODELS.get(key)
+        if models is None:
+            models = _STAGE_MODELS[key] = {}
+            # id() values are reused after an object dies: forget its models then.
+            weakref.finalize(base, _forget_stage_models, key)
+        model = models.get(variant)
+        if model is None:
+            try:
+                model = _build_stage_model(base, extra)
+            except Exception:
+                return base     # the provider default still works; only the saving is lost
+            models[variant] = model
+    return model
 
 
 # ---------------------------------------------------------
