@@ -456,6 +456,8 @@ class RunLog:
         self.stages = []
         self.calls = []
         self.waits = []
+        # Optimization events: batches, fallbacks, skipped calls, RAG strategy.
+        self.events = []
 
         self._t0 = time.perf_counter()
         self._stage_t0 = {}
@@ -541,6 +543,11 @@ class RunLog:
         with self._lock:
             self.calls.append(record)
 
+    def add_event(self, stage, kind, data):
+        """An optimization event (batch, fallback, skipped call, RAG strategy)."""
+        with self._lock:
+            self.events.append({"stage": stage or self.command, "kind": kind, "at": _stamp(), **data})
+
     def add_wait(self, stage, reason, seconds):
         """A pause before retrying a call Google refused (429, 503, ...)."""
         with self._lock:
@@ -564,6 +571,7 @@ class RunLog:
             calls = [dict(c) for c in self.calls]
             stages = [dict(s) for s in self.stages]
             waits = [dict(w) for w in self.waits]
+            events = [dict(e) for e in self.events]
             header = {
                 "run_id": self.run_id,
                 "codebase": self.codebase,
@@ -576,19 +584,49 @@ class RunLog:
                 "elapsed_seconds": self.elapsed_seconds,
             }
 
-        def totals(call_subset, wait_subset):
+        def totals(call_subset, wait_subset, event_subset=()):
             input_tokens = sum(c["input_tokens"] or 0 for c in call_subset)
             output_tokens = sum(c["output_tokens"] or 0 for c in call_subset)
+            thinking_tokens = sum(c["thinking_tokens"] or 0 for c in call_subset)
+            retry_waits = [w for w in wait_subset if w["reason"] not in ("request_spacing", "daily_quota_blocked")]
+            tokens_by_step = {}
+            for c in call_subset:
+                step = c["step"] or "other"
+                entry = tokens_by_step.setdefault(step, {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+                                                          "thinking_tokens": 0})
+                entry["calls"] += 1
+                entry["input_tokens"] += c["input_tokens"] or 0
+                entry["output_tokens"] += c["output_tokens"] or 0
+                entry["thinking_tokens"] += c["thinking_tokens"] or 0
+            events_by_kind = {}
+            for e in event_subset:
+                entry = events_by_kind.setdefault(e["kind"], {"count": 0, "items": 0})
+                entry["count"] += 1
+                entry["items"] += int(e.get("items") or 0)
             return {
+                # Token counts are provider-reported (usage metadata on each
+                # answer); calls without usage are counted, never estimated.
+                "usage_source": "provider-reported",
                 "calls": len(call_subset),
+                "successful_calls": sum(c["status"] == "success" for c in call_subset),
                 "failed_calls": sum(c["status"] == "failed" for c in call_subset),
+                "calls_missing_usage": sum(
+                    c["status"] == "success" and c["input_tokens"] is None for c in call_subset
+                ),
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 # Part of output_tokens, not extra.
-                "thinking_tokens": sum(
-                    c["thinking_tokens"] or 0 for c in call_subset
-                ),
+                "thinking_tokens": thinking_tokens,
+                "visible_output_tokens": output_tokens - thinking_tokens,
                 "total_tokens": input_tokens + output_tokens,
+                "tokens_by_step": tokens_by_step,
+                "retries": len(retry_waits),
+                "rate_limit_wait_seconds": round(sum(w["seconds"] for w in retry_waits), 1),
+                "request_spacing_seconds": round(sum(
+                    w["seconds"] for w in wait_subset if w["reason"] == "request_spacing"), 1),
+                "requests_blocked_by_daily_quota": sum(
+                    w["reason"] == "daily_quota_blocked" for w in wait_subset),
+                "optimization_events": events_by_kind,
                 # e.g. {"judgement": 5, "refinement": 1}
                 "calls_by_step": dict(Counter(
                     c["step"] for c in call_subset if c["step"]
@@ -606,14 +644,18 @@ class RunLog:
             stage.update(totals(
                 [c for c in calls if c["stage"] == name],
                 [w for w in waits if w["stage"] == name],
+                [e for e in events if e["stage"] == name],
             ))
 
+        rag = sorted({e.get("pipeline") for e in events if e["kind"] == "rag_pipeline" and e.get("pipeline")})
         return {
             **header,
-            "totals": totals(calls, waits),
+            "rag_pipelines": rag,
+            "totals": totals(calls, waits, events),
             "stages": stages,
             "calls": calls,
             "waits": waits,
+            "events": events,
         }
 
     def save(self):
@@ -707,6 +749,21 @@ def current_run_redactions():
     }
 
 
+def record_event(kind, **data):
+    """
+    Note an optimization event in the current run's log (a batch and its
+    size as items=, a fallback, a skipped call, the RAG strategy as
+    pipeline=). Does nothing outside a tracked command.
+    """
+    try:
+        run = _run_var.get()
+
+        if run is not None:
+            run.add_event(_stage_var.get(), kind, data)
+    except Exception:
+        pass
+
+
 def record_wait(reason, seconds):
     """
     Note in the current run's log that a call is waiting to retry.
@@ -750,6 +807,12 @@ def track_command(app_dir, codebase_name, command):
     run = _run_var.get()
 
     if run is None:
+        # A new run may try again after an earlier daily-quota stop.
+        try:
+            from agent.llm_controls import reset_run_state
+            reset_run_state()
+        except Exception:
+            pass
         run = RunLog(app_dir, codebase_name, command)
         token = _run_var.set(run)
         try:

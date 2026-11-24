@@ -32,6 +32,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 from langchain_core.runnables import Runnable
 
+from agent import llm_controls
 from agent.request_redaction import redact_model_input, redact_prompts
 from backend.progress_logging import progress
 from backend.token_usage import REDACTION_METADATA_KEY, record_wait, status_code
@@ -210,11 +211,14 @@ def _plan_retry(exc, attempt, waited, label):
 
     if code == 429:
         if _is_quota_exhausted(exc):
-            raise DailyLimitError(
+            error = DailyLimitError(
                 f"This {label} API key has hit its daily limit or is out of "
                 "credit. Try again later, check your plan and billing, or "
                 "select a different key."
-            ) from exc
+            )
+            # No further request is sent in this run (llm_controls).
+            llm_controls.BREAKER.trip(error)
+            raise error from exc
 
         # Jitter so a batch of calls that hit the limit together does not
         # all retry in the same instant.
@@ -262,8 +266,22 @@ def _announce(reason, wait, label):
     record_wait(reason, wait)
 
 
+def _before_request(label, provider):
+    """
+    Seconds to wait before sending, from the shared request limiter.
+
+    Raises the run's DailyLimitError without sending anything once the daily
+    quota is known to be used up.
+    """
+    tripped = llm_controls.BREAKER.tripped_by
+    if tripped is not None:
+        record_wait("daily_quota_blocked", 0)
+        raise DailyLimitError(str(tripped))
+    return llm_controls.LIMITER.reserve(llm_controls.requests_per_minute(provider))
+
+
 @lru_cache(maxsize=None)
-def _retrying(base, label):
+def _retrying(base, label, provider=None):
     """
     A subclass of the given LangChain chat model that waits out rate limits
     and busy servers.
@@ -271,12 +289,19 @@ def _retrying(base, label):
     Retrying inside _generate/_agenerate, rather than wrapping the model, keeps
     it a chat model: the agents' with_structured_output() still works, and
     token recording sees one call per successful answer.
+
+    Every attempt first takes a slot from the shared request limiter, so
+    concurrent calls from all agents stay within the per-minute limit.
     """
 
     def _generate(self, *args, **kwargs):
         attempt, waited = 0, 0.0
 
         while True:
+            spacing = _before_request(label, provider)
+            if spacing:
+                record_wait("request_spacing", spacing)
+                time.sleep(spacing)
             try:
                 return base._generate(self, *args, **kwargs)
             except Exception as exc:
@@ -290,6 +315,10 @@ def _retrying(base, label):
         attempt, waited = 0, 0.0
 
         while True:
+            spacing = _before_request(label, provider)
+            if spacing:
+                record_wait("request_spacing", spacing)
+                await asyncio.sleep(spacing)
             try:
                 return await base._agenerate(self, *args, **kwargs)
             except Exception as exc:
@@ -457,6 +486,7 @@ def build_chat_model(
     max_output_tokens=None,
     retry=True,
     timeout=None,
+    stage=None,
 ):
     """
     The LangChain chat model for one provider.
@@ -521,8 +551,11 @@ def build_chat_model(
     if timeout is not None:
         kwargs["timeout"] = timeout
 
+    # A lower thinking level for simple stages, where the model supports it.
+    kwargs.update(llm_controls.thinking_kwargs(provider, config.model, stage))
+
     if retry:
-        model_class = _retrying(model_class, label)
+        model_class = _retrying(model_class, label, provider)
 
     # Always, including the key check: nothing reaches a provider unredacted.
     model_class = redacting(model_class)
@@ -530,14 +563,32 @@ def build_chat_model(
     return model_class(model=config.model, api_key=config.api_key, **kwargs)
 
 
-def make_llm(max_output_tokens=None):
+def make_llm(max_output_tokens=None, stage=None):
     """
     The chat model every agent uses unless a test passes its own.
 
     max_output_tokens caps one answer (thinking included on models that
-    think). Left unset, each provider uses its own default.
+    think). Left unset, each provider uses its own default. stage selects
+    the stage's thinking level (agent/llm_controls.py).
     """
-    return build_chat_model(get_active_config(), max_output_tokens)
+    return build_chat_model(get_active_config(), max_output_tokens, stage=stage)
+
+
+def llm_for_stage(base, stage):
+    """
+    `base`, or a copy of it with `stage`'s thinking level when the provider
+    and model support one. A model a test injected is returned unchanged.
+    """
+    if type(base).__module__ != __name__:
+        return base
+    is_google = any(cls.__name__ == "ChatGoogleGenerativeAI" for cls in type(base).__mro__)
+    extra = llm_controls.thinking_kwargs("google" if is_google else "", getattr(base, "model", ""), stage)
+    if not extra:
+        return base
+    try:
+        return base.model_copy(update=extra)
+    except Exception:
+        return base
 
 
 # ---------------------------------------------------------
