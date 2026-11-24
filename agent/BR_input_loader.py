@@ -146,12 +146,63 @@ def deduplicate_rule_candidates(candidates: list[RuleCandidate]) -> list[RuleCan
     @param candidates Rule candidates, typically from load_rule_candidates().
     @return New list of merged RuleCandidate objects.
     """
+    from agent import llm_controls
+
     groups: dict[tuple[str, str], list[RuleCandidate]] = {}
     for candidate in candidates:
         key = (candidate.source_directory, " ".join(candidate.rule.split()))
         groups.setdefault(key, []).append(candidate)
 
-    return [merge_rule_candidates(group) for group in groups.values()]
+    merged = [merge_rule_candidates(group) for group in groups.values()]
+    if len(merged) < len(candidates):
+        llm_controls.record_event("duplicate_rules_merged", items=len(candidates) - len(merged))
+    near = near_duplicate_pairs(merged)
+    if near:
+        # Reported only: wording differences may hide different requirements,
+        # so merging stays with the condenser, which keeps them apart when unsure.
+        llm_controls.record_event("near_duplicate_rules_seen", items=len(near))
+    return merged
+
+
+_INFERENCE_PREFIX = "inference:"
+_TRAILING = ".;:!"
+
+
+def rule_identity(text: str) -> str:
+    """
+    A looser comparison key used only to report near duplicates: case,
+    trailing punctuation and an "Inference:" label ignored. Merging keeps the
+    stricter policy above (only whitespace is ignored).
+    """
+    normal = " ".join(text.split()).casefold()
+    if normal.startswith(_INFERENCE_PREFIX):
+        normal = normal[len(_INFERENCE_PREFIX):].strip()
+    return normal.rstrip(_TRAILING).strip()
+
+
+def near_duplicate_pairs(candidates: list[RuleCandidate], threshold: float = 0.8) -> list[tuple[int, int]]:
+    """
+    Pairs of rules in one directory that share most of their words and all
+    their numbers. Used only for reporting; nothing is merged.
+    """
+    import re
+
+    def words(text):
+        return set(re.findall(r"[a-z0-9.]+", rule_identity(text)))
+
+    def numbers(text):
+        return sorted(re.findall(r"\d+(?:\.\d+)?", text))
+
+    pairs = []
+    for i, a in enumerate(candidates):
+        for j in range(i + 1, len(candidates)):
+            b = candidates[j]
+            if a.source_directory != b.source_directory or numbers(a.rule) != numbers(b.rule):
+                continue
+            wa, wb = words(a.rule), words(b.rule)
+            if wa and wb and len(wa & wb) / len(wa | wb) >= threshold:
+                pairs.append((i, j))
+    return pairs
 
 
 def merge_rule_candidates(group: list[RuleCandidate], rule: str = None) -> RuleCandidate:

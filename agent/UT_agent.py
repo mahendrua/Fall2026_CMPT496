@@ -24,6 +24,7 @@ from lsp.context import CodebaseContext
 from lsp.retriever import retrieve_lsp_context
 
 from agent.llm import make_llm
+from agent.prompt_context import generation_explanation
 from agent.states.UT_agent_state import UTGraphState
 from agent.structured_output.UT_output import UnitTest, ValidatedRule, CorrectorOutput, WebQueries, MultiRetrievalOutput
 from agent import adaptive_rag
@@ -1265,7 +1266,7 @@ async def _generate_single_test(
             - ID: {rule.id}
             - RULE STATEMENT: {rule.rule}
             - TARGET DIRECTORY: {rule.source_directory}
-            - EXPLANATION FOR VALIDATION: {rule.explanation}
+            - EXPLANATION FOR VALIDATION: {generation_explanation(rule.explanation)}
 
             #### RETRIEVED SOURCE CODE CONTEXT:
             {code_text}

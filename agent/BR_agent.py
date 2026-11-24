@@ -16,7 +16,8 @@ from agent.structured_output.file_summary_output import BusinessRule
 from agent.BR_input_loader import merge_rule_candidates
 from agent.br_condensation_safety import apply_condenser_safety
 from langgraph.graph import StateGraph, START, END
-from agent.llm import make_llm
+from agent.llm import llm_for_stage, make_llm
+from agent.llm_controls import record_event
 import os
 import sys
 import json
@@ -267,8 +268,12 @@ class BRAgent:
             dir_name: group for dir_name, group in dir_groups.items() if len(group) > 1
         }
 
-        # Batch async LLM calls for multi-rule groups
-        structured_llm = self.llm.with_structured_output(CondenserOutput)
+        if len(multi_rule_groups) < len(dir_groups):
+            record_event("condenser_skipped", items=len(dir_groups) - len(multi_rule_groups))
+
+        # Batch async LLM calls for multi-rule groups. Condensing is a
+        # comparison task: low thinking where the model supports it.
+        structured_llm = llm_for_stage(self.llm, "condenser").with_structured_output(CondenserOutput)
         sorted_multi_dirs = sorted(multi_rule_groups.keys())
 
         async def run_batch():

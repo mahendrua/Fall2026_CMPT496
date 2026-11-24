@@ -13,6 +13,7 @@ from agent.structured_output.IT_output import (
 from agent import adaptive_rag
 from langgraph.graph import StateGraph, START, END
 from agent.llm import make_llm
+from agent.prompt_context import generation_explanation, grouping_explanation
 import os
 import sys
 import json
@@ -344,8 +345,8 @@ class ITAgent:
             Business Rule:
             {rule.rule}
 
-            Validation Explanation:
-            {rule.explanation}
+            Validation Evidence:
+            {grouping_explanation(rule.explanation)}
 
             Source Directory:
             {rule.source_directory}
@@ -1539,7 +1540,7 @@ async def _generate_single_test(
             {rule.rule}
 
             Validation Explanation:
-            {rule.explanation}
+            {generation_explanation(rule.explanation)}
 
             Source Directory:
             {rule.source_directory}
