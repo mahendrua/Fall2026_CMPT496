@@ -174,7 +174,8 @@ def test_real_google_models_get_a_low_thinking_copy(monkeypatch):
     base = llm.build_chat_model(config)
     light = llm.llm_for_stage(base, "condenser")
 
-    assert light is not base and light.thinking_level == "low"
+    # The agent's own model, with low thinking sent as a request option.
+    assert light.base is base and light.options == {"thinking_level": "low"}
     assert base.thinking_level in (None, "")             # the original is unchanged
     assert llm.llm_for_stage(base, "validator") is base
 

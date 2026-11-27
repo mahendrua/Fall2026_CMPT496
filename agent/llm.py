@@ -24,9 +24,8 @@ import asyncio
 import random
 import re
 import sys
-import threading
 import time
-import weakref
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -268,6 +267,12 @@ def _announce(reason, wait, label):
     record_wait(reason, wait)
 
 
+# Options for the requests made inside one stage call, such as
+# {"thinking_level": "low"} (llm_for_stage). A ContextVar, so concurrent
+# calls in other threads or asyncio tasks keep their own options.
+_REQUEST_OPTIONS: ContextVar[dict] = ContextVar("checkpoint_request_options", default={})
+
+
 def _before_request(label, provider):
     """
     Seconds to wait before sending, from the shared request limiter.
@@ -306,7 +311,7 @@ def _retrying(base, label):
                 record_wait("request_spacing", spacing)
                 time.sleep(spacing)
             try:
-                return base._generate(self, *args, **kwargs)
+                return base._generate(self, *args, **{**_REQUEST_OPTIONS.get(), **kwargs})
             except Exception as exc:
                 wait, reason = _plan_retry(exc, attempt, waited, label)
 
@@ -323,7 +328,7 @@ def _retrying(base, label):
                 record_wait("request_spacing", spacing)
                 await asyncio.sleep(spacing)
             try:
-                return await base._agenerate(self, *args, **kwargs)
+                return await base._agenerate(self, *args, **{**_REQUEST_OPTIONS.get(), **kwargs})
             except Exception as exc:
                 wait, reason = _plan_retry(exc, attempt, waited, label)
 
@@ -577,70 +582,87 @@ def make_llm(max_output_tokens=None, stage=None):
     return build_chat_model(get_active_config(), max_output_tokens, stage=stage)
 
 
-# Stage models (e.g. low thinking) built for an agent's model, keyed by
-# id(base) and dropped when that model is garbage-collected.
-_STAGE_MODELS: dict[int, dict] = {}
-_STAGE_MODELS_LOCK = threading.Lock()
-
-
-def _forget_stage_models(key):
-    with _STAGE_MODELS_LOCK:
-        _STAGE_MODELS.pop(key, None)
-
-
-def _build_stage_model(base, extra):
+class _StageRunnable:
     """
-    A new model with the same settings as `base` plus `extra`, and its OWN
-    provider client.
+    A structured-output chain whose calls carry the stage's request options.
 
-    Not base.model_copy(): that is a shallow copy sharing base's client, and
-    ChatGoogleGenerativeAI.__del__ closes its client, so when the copy was
-    garbage-collected it closed the agent's client too ("Cannot send a
-    request, as the client has been closed.").
+    The options are set only while this chain runs, and only in the current
+    thread or asyncio task (a ContextVar), so other calls are unaffected.
     """
-    settings = dict(
-        model=base.model,
-        api_key=base.google_api_key,
-        max_retries=base.max_retries,
-        max_output_tokens=base.max_output_tokens,
-        timeout=base.timeout,
-    )
-    return type(base)(**{key: value for key, value in settings.items() if value is not None}, **extra)
+
+    def __init__(self, chain, options):
+        self._chain = chain
+        self._options = dict(options)
+
+    def invoke(self, *args, **kwargs):
+        token = _REQUEST_OPTIONS.set({**_REQUEST_OPTIONS.get(), **self._options})
+        try:
+            return self._chain.invoke(*args, **kwargs)
+        finally:
+            _REQUEST_OPTIONS.reset(token)
+
+    async def ainvoke(self, *args, **kwargs):
+        token = _REQUEST_OPTIONS.set({**_REQUEST_OPTIONS.get(), **self._options})
+        try:
+            return await self._chain.ainvoke(*args, **kwargs)
+        finally:
+            _REQUEST_OPTIONS.reset(token)
+
+    def batch(self, inputs, *args, **kwargs):
+        return [self.invoke(item, *args, **kwargs) for item in inputs]
+
+    async def abatch(self, inputs, *args, **kwargs):
+        return [await self.ainvoke(item, *args, **kwargs) for item in inputs]
+
+    def __getattr__(self, name):
+        return getattr(self._chain, name)
+
+
+class _StageModel:
+    """
+    The agent's own model, used for one stage with extra request options
+    (e.g. low thinking).
+
+    Not a copy and not a second model: the same object, and so the same
+    provider client, is used for every call. (A model_copy() shared the
+    client and closed it when the copy was garbage-collected; a separately
+    built model opened a second client per agent.)
+    """
+
+    def __init__(self, base, options):
+        self.base = base
+        self.options = dict(options)
+
+    def with_structured_output(self, *args, **kwargs):
+        return _StageRunnable(self.base.with_structured_output(*args, **kwargs), self.options)
+
+    def invoke(self, *args, **kwargs):
+        return _StageRunnable(self.base, self.options).invoke(*args, **kwargs)
+
+    async def ainvoke(self, *args, **kwargs):
+        return await _StageRunnable(self.base, self.options).ainvoke(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
 
 
 def llm_for_stage(base, stage):
     """
-    `base`, or a model like it with `stage`'s thinking level when the
-    provider and model support one. A model a test injected is returned
-    unchanged.
+    `base`, used with `stage`'s thinking level when the provider and model
+    support one; `base` itself otherwise. A model a test injected is
+    returned unchanged.
 
-    The stage model is built once per base model and stage, has its own
-    client, and lives exactly as long as `base`: it is never a copy sharing
-    base's client, so neither can close the other's.
+    The thinking level is sent with each request of the stage (the Google
+    model reads thinking_level from its request options); the model and its
+    client are the agent's own, as everywhere else.
     """
     if type(base).__module__ != __name__:
         return base
     is_google = any(cls.__name__ == "ChatGoogleGenerativeAI" for cls in type(base).__mro__)
-    extra = llm_controls.thinking_kwargs("google" if is_google else "", getattr(base, "model", ""), stage)
-    if not extra:
+    options = llm_controls.thinking_kwargs("google" if is_google else "", getattr(base, "model", ""), stage)
+    if not options:
         return base
-    key = id(base)
-    variant = tuple(sorted(extra.items()))
-    with _STAGE_MODELS_LOCK:
-        models = _STAGE_MODELS.get(key)
-        if models is None:
-            models = _STAGE_MODELS[key] = {}
-            # id() values are reused after an object dies: forget its models then.
-            weakref.finalize(base, _forget_stage_models, key)
-        model = models.get(variant)
-        if model is None:
-            try:
-                model = _build_stage_model(base, extra)
-            except Exception:
-                return base     # the provider default still works; only the saving is lost
-            models[variant] = model
-    return model
-
+    return _StageModel(base, options)
 
 # ---------------------------------------------------------
 # Key verification

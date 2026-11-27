@@ -1,15 +1,23 @@
 """
 @file llm_client_lifecycle_test.py
 @brief Regression tests for "Cannot send a request, as the client has been
-       closed." on the token-optimization branch.
+       closed." and the follow-up hang in "Generating directory summaries..."
+       on the token-optimization branch.
 
 Root cause: llm_for_stage() built the low-thinking model with model_copy(), a
-shallow copy that shared the agent model's google-genai client.
+shallow copy sharing the agent model's google-genai client.
 ChatGoogleGenerativeAI.__del__ closes its client, so when the temporary copy
 was garbage-collected (right after the directory context analyser's call) it
-closed the agent's client, and every later call failed.
+closed the agent's client, and every later call failed. The first fix built
+a second model with its own client per agent, which then hung on the first
+real request in the directory step.
 
-The real ChatGoogleGenerativeAI class and its real __del__ are used. Only the
+Fix: no copy and no second model. llm_for_stage() returns the agent's own
+model wrapped so each of the stage's requests carries the thinking level as
+a request option (the Google model reads thinking_level per request): one
+model and one client per agent, as on wyatt-ian-integration-fixed.
+
+The real ChatGoogleGenerativeAI class and its real __del__ are used; only the
 network is faked: each model's client is a FakeGenaiClient that, like the
 real SDK, refuses requests once closed. No API calls are made.
 """
@@ -29,6 +37,7 @@ sys.path.insert(0, str(REPO))
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 from langchain_google_genai import ChatGoogleGenerativeAI  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
 
 from agent import llm, llm_controls  # noqa: E402
 
@@ -69,16 +78,19 @@ class Quota429(Exception):
         self.status_code = 429
 
 
+class Answer(BaseModel):
+    value: str
+
+
 @pytest.fixture(autouse=True)
 def fake_network(monkeypatch):
     """Every Google model gets its own fake client; requests go through it."""
     monkeypatch.setattr(llm_controls, "dotenv_values", lambda path: {})
-    for name in ("CHECKPOINT_THINKING", "CHECKPOINT_MAX_REQUESTS_PER_MINUTE"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("CHECKPOINT_THINKING", raising=False)
     monkeypatch.setenv("CHECKPOINT_MAX_REQUESTS_PER_MINUTE", "0")
     llm_controls.BREAKER.reset()
     FakeGenaiClient.instances = []
-    script = {"errors": []}           # exceptions to raise on the next requests
+    script = {"errors": [], "levels": []}
 
     original_init = ChatGoogleGenerativeAI.__init__
 
@@ -86,19 +98,26 @@ def fake_network(monkeypatch):
         original_init(self, *args, **kwargs)
         self.client = FakeGenaiClient()     # replaces the real SDK client (never used)
 
-    def reply(self):
+    def reply(self, kwargs):
         if script["errors"]:
             raise script["errors"].pop(0)
         self.client.send()
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(
-            content=f"ok ({getattr(self, 'thinking_level', None) or 'default'})"))])
+        # As the real model does (_build_thinking_config): a request option
+        # wins over the model's own setting.
+        level = kwargs.get("thinking_level", getattr(self, "thinking_level", None)) or "default"
+        script["levels"].append(level)
+        if kwargs.get("response_json_schema"):
+            text = Answer(value=level).model_dump_json()
+        else:
+            text = f"ok ({level})"
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
     def generate(self, messages, stop=None, run_manager=None, **kwargs):
-        return reply(self)
+        return reply(self, kwargs)
 
     async def agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         await asyncio.sleep(0)
-        return reply(self)
+        return reply(self, kwargs)
 
     monkeypatch.setattr(ChatGoogleGenerativeAI, "__init__", init)
     monkeypatch.setattr(ChatGoogleGenerativeAI, "_generate", generate)
@@ -122,13 +141,18 @@ async def aask(model, text="hi"):
     return (await model.ainvoke(text)).content
 
 
+def structured(model, stage=None):
+    chain = (llm.llm_for_stage(model, stage) if stage else model).with_structured_output(Answer)
+    return chain.invoke("hi").value
+
+
 # ---------------------------------------------------------------------------
 # The root cause, and that it is gone
 # ---------------------------------------------------------------------------
 
 def test_a_shallow_copy_closes_the_original_client_when_it_is_collected():
     # Documents the root cause with the library's own __del__: this is what
-    # the old llm_for_stage did.
+    # the first token-optimization version of llm_for_stage did.
     base = agent_model()
     copy = base.model_copy(update={"thinking_level": "low"})
     assert copy.client is base.client
@@ -138,76 +162,80 @@ def test_a_shallow_copy_closes_the_original_client_when_it_is_collected():
         ask(base)
 
 
-def test_the_directory_agent_sequence_no_longer_closes_the_agents_client():
+def test_the_directory_agent_sequence_works_with_one_client():
     base = agent_model()
-    assert ask(llm.llm_for_stage(base, "context_analyser")) == "ok (low)"   # temporary, then dropped
+    assert structured(base, "context_analyser") == "low"        # temporary stage object, then dropped
     gc.collect()
-    assert ask(base) == "ok (default)"                                          # root summariser
-    assert ask(llm.llm_for_stage(base, "judgement")) == "ok (low)"
+    assert structured(base) == "default"                        # root summariser
+    assert structured(base, "judgement") == "low"
     gc.collect()
-    assert ask(base) == "ok (default)"                                          # business rules extractor
+    assert structured(base) == "default"                        # business rules extractor
+    assert len(FakeGenaiClient.instances) == 1                 # never a second client
 
 
-def test_stage_models_have_their_own_client_and_the_same_settings():
+def test_a_stage_uses_the_agents_own_model_and_client():
     base = agent_model(max_output_tokens=4096, timeout=30)
     light = llm.llm_for_stage(base, "condenser")
 
-    assert light is not base and light.client is not base.client
-    assert (light.model, light.max_output_tokens, light.timeout, light.max_retries) == \
-        (base.model, base.max_output_tokens, base.timeout, base.max_retries)
-    assert light.google_api_key.get_secret_value() == base.google_api_key.get_secret_value()
-    assert light.thinking_level == "low" and base.thinking_level in (None, "")
-    assert type(light) is type(base)                       # retries and redaction included
-    assert llm.llm_for_stage(base, "judgement") is light   # one per base and thinking level
-    assert llm.llm_for_stage(base, "validator") is base    # default-thinking stages use base
+    assert light.base is base and light.client is base.client
+    assert light.options == {"thinking_level": "low"}
+    assert base.thinking_level in (None, "")                    # the agent's model is unchanged
+    assert ask(light) == "ok (low)" and ask(base) == "ok (default)"
+    assert llm.llm_for_stage(base, "validator") is base         # default-thinking stages use base
+    assert len(FakeGenaiClient.instances) == 1
 
 
-def test_repeated_requests_on_both_models():
+def test_repeated_requests_on_one_client():
     base = agent_model()
     for _ in range(25):
-        assert ask(llm.llm_for_stage(base, "condenser")) == "ok (low)"
-        assert ask(base) == "ok (default)"
+        assert structured(base, "condenser") == "low"
+        assert structured(base) == "default"
         gc.collect()
-    assert sum(c.requests for c in FakeGenaiClient.instances) == 50
+    assert [c.requests for c in FakeGenaiClient.instances] == [50]
 
 
 def test_sequential_agents_and_pipeline_runs_in_one_session():
     for run in range(3):                      # three commands, each with new agents
         for _ in range(4):                    # file, directory, rules, unit tests
             base = agent_model()
-            assert ask(llm.llm_for_stage(base, "judgement")) == "ok (low)"
-            assert ask(base) == "ok (default)"
+            assert structured(base, "judgement") == "low"
+            assert structured(base) == "default"
             del base
             gc.collect()
-    # Every client used was open when used; the finished agents' clients are released.
-    assert all(c.requests > 0 for c in FakeGenaiClient.instances)
+    assert len(FakeGenaiClient.instances) == 12               # one per agent
+    assert all(c.requests == 2 and c.closed for c in FakeGenaiClient.instances)   # used, then released
 
 
-def test_cleanup_releases_the_stage_model_with_its_agent():
+def test_dropping_a_stage_closes_nothing_and_the_agent_cleans_up_as_before():
     base = agent_model()
-    llm.llm_for_stage(base, "condenser")
-    key = id(base)
-    assert key in llm._STAGE_MODELS
-    clients = list(FakeGenaiClient.instances)
+    light = llm.llm_for_stage(base, "condenser")
+    assert ask(light) == "ok (low)"
+    client = FakeGenaiClient.instances[0]
+    del light
+    gc.collect()
+    assert not client.closed
+    assert ask(base) == "ok (default)"
     del base
     gc.collect()
-    assert key not in llm._STAGE_MODELS                     # no stale entry for a reused id()
-    assert all(c.closed for c in clients)                  # both clients closed once nothing uses them
+    assert client.closed
 
 
-def test_concurrent_and_batched_requests_on_one_event_loop():
+def test_concurrent_and_batched_requests_keep_their_own_thinking_level(fake_network):
     base = agent_model()
 
     async def run():
-        light = llm.llm_for_stage(base, "condenser")
-        return await asyncio.gather(*([aask(base) for _ in range(6)] + [aask(light) for _ in range(6)]))
+        return await asyncio.gather(*(
+            [aask(llm.llm_for_stage(base, "judgement")) for _ in range(6)] + [aask(base) for _ in range(6)]
+        ))
 
     loop = asyncio.new_event_loop()
     try:
         results = loop.run_until_complete(run())
     finally:
         loop.close()
-    assert results.count("ok (default)") == 6 and results.count("ok (low)") == 6
+    assert results.count("ok (low)") == 6 and results.count("ok (default)") == 6
+    assert llm._REQUEST_OPTIONS.get() == {}                     # nothing left set afterwards
+    assert ask(base) == "ok (default)"
 
 
 def test_models_are_reused_across_event_loops():
@@ -221,9 +249,10 @@ def test_models_are_reused_across_event_loops():
         finally:
             loop.close()
         gc.collect()
+    assert len(FakeGenaiClient.instances) == 1
 
 
-def test_cancellation_then_a_new_run(fake_network):
+def test_cancellation_then_a_new_run():
     base = agent_model()
 
     async def cancelled():
@@ -232,41 +261,41 @@ def test_cancellation_then_a_new_run(fake_network):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert llm._REQUEST_OPTIONS.get() == {}
 
     asyncio.run(cancelled())
     gc.collect()
     restarted = agent_model()                 # the backend restarts the pipeline with new agents
-    assert ask(llm.llm_for_stage(restarted, "condenser")) == "ok (low)"
-    assert ask(restarted) == "ok (default)"
+    assert structured(restarted, "condenser") == "low"
+    assert structured(restarted) == "default"
 
 
-def test_a_temporary_rate_limit_is_retried_on_both_models(fake_network):
+def test_a_temporary_rate_limit_is_retried_with_the_same_thinking_level(fake_network):
     base = agent_model()
     fake_network["errors"] = [Quota429("Resource exhausted, retry in 0.01s")]
-    assert ask(llm.llm_for_stage(base, "condenser")) == "ok (low)"
+    assert structured(base, "condenser") == "low"
     fake_network["errors"] = [Quota429("Resource exhausted, retry in 0.01s")]
-    assert ask(base) == "ok (default)"
+    assert structured(base) == "default"
     assert llm_controls.BREAKER.tripped_by is None
 
 
-def test_a_daily_quota_stops_both_models_until_the_next_run(fake_network):
+def test_a_daily_quota_stops_every_request_until_the_next_run(fake_network):
     base = agent_model()
-    light = llm.llm_for_stage(base, "condenser")
     fake_network["errors"] = [Quota429("Quota exceeded for metric: generate_content requests per day")]
 
     with pytest.raises(llm.DailyLimitError):
-        ask(light)
-    sent = sum(c.requests for c in FakeGenaiClient.instances)
-    for model in (base, light):
+        ask(llm.llm_for_stage(base, "condenser"))
+    sent = FakeGenaiClient.instances[0].requests
+    for model in (base, llm.llm_for_stage(base, "judgement")):
         with pytest.raises(llm.DailyLimitError):
             ask(model)                                          # nothing more is sent
-    assert sum(c.requests for c in FakeGenaiClient.instances) == sent
+    assert FakeGenaiClient.instances[0].requests == sent
 
     llm_controls.reset_run_state()                              # next command
-    assert ask(light) == "ok (low)" and ask(base) == "ok (default)"
+    assert ask(llm.llm_for_stage(base, "condenser")) == "ok (low)" and ask(base) == "ok (default)"
 
 
-def test_injected_test_models_and_other_providers_are_untouched():
+def test_injected_test_models_are_untouched():
     class Injected:
         model = "gemini-3-flash-preview"
 
@@ -274,8 +303,8 @@ def test_injected_test_models_and_other_providers_are_untouched():
     assert llm.llm_for_stage(injected, "condenser") is injected
 
 
-def test_a_stage_model_that_cannot_be_built_falls_back_to_the_agents_model(monkeypatch):
+def test_thinking_off_switch_uses_the_agents_model_directly(monkeypatch):
+    monkeypatch.setenv("CHECKPOINT_THINKING", "provider")
     base = agent_model()
-    monkeypatch.setattr(llm, "_build_stage_model", lambda base, extra: (_ for _ in ()).throw(ValueError("x")))
     assert llm.llm_for_stage(base, "condenser") is base
-    assert ask(base) == "ok (default)"
+    assert structured(base) == "default"
