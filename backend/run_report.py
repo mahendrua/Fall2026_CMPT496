@@ -64,7 +64,11 @@ def write_run_report(codebase, app_dir, run_log_path=None, open_browser=False):
             save_text(folder / "project_diagram.svg", diagram["svg"])
 
         path = folder / REPORT_NAME
-        save_text(path, render(data, diagram))
+        # Written exactly as rendered: the page's Content-Security-Policy
+        # allows its script by SHA-256, and Windows text mode would turn every
+        # \n into \r\n, change that hash and block the script, leaving the
+        # report blank.
+        save_text(path, render(data, diagram), newline="\n")
         logger.info("Run report written to %s", path)
 
         if open_browser:

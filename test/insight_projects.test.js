@@ -79,7 +79,7 @@ function renderer({ selectedPath = '', projects = [], fail = false } = {}) {
     vm.createContext(context);
     vm.runInContext(`let selectedCodebasePath = ${JSON.stringify(selectedPath)};\n` +
         extract('function pipelineCodebaseName()', '\nfunction enterInsightFolder') +
-        '\nthis.api = { getSelectedCodebaseName, refreshInsightProjects, ' +
+        '\nthis.api = { getSelectedCodebaseName, refreshInsightProjects, insightsCodebaseArgument, ' +
         'set: (name) => { insightsProjectName = name; }, select: (p) => { selectedCodebasePath = p; } };', context);
     return { api: context.api, page };
 }
@@ -152,4 +152,51 @@ test('opening insights refreshes the project list, and the page and preload prov
     assert.ok(preload.includes('listInsightProjects: () => ipcRenderer.invoke("list-insight-projects")'));
     const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
     assert.ok(main.includes('registerProtectedHandler("list-insight-projects"'));
+});
+
+// ---------------------------------------------------------------------------
+// Consistency Review, Unit Tests and the run report after a run
+// ---------------------------------------------------------------------------
+
+test('Consistency Review gets the pipeline folder for its project, else the saved project name', async () => {
+    let { api } = renderer({ selectedPath: 'C:\\Users\\me\\BankingTest', projects: ['BankingTest'] });
+    await api.refreshInsightProjects();
+    assert.equal(api.insightsCodebaseArgument(), 'C:\\Users\\me\\BankingTest');
+
+    ({ api } = renderer({ projects: ['BankingTest'] }));          // after a restart
+    await api.refreshInsightProjects();
+    assert.equal(api.insightsCodebaseArgument(), 'BankingTest');
+
+    ({ api } = renderer({ projects: [] }));
+    await api.refreshInsightProjects();
+    assert.equal(api.insightsCodebaseArgument(), '');
+    const handler = extract('document.getElementById("viewConsistencyBtn")', '\n});\n');
+    assert.ok(handler.includes('insightsCodebaseArgument()') && !handler.includes('selectedCodebasePath'));
+});
+
+test('saved unit tests look like business rules to the generic preview, so the view reads them raw', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8').replace(/\r\n/g, '\n');
+    const start = main.indexOf('function detectFileType');
+    const detect = new Function(main.slice(start, main.indexOf('\nfunction ', start + 10)) + '\nreturn detectFileType;')();
+    const savedTests = [{ id: 1, rule: 'Deposits must be positive.', imports: [], unit_test: 'def test_x(): pass' }];
+    assert.equal(detect(savedTests), 'business_rules');            // why the old view showed nothing
+
+    const units = extract('document.getElementById("viewUnitTestsBtn")', '\n});\n');
+    assert.ok(units.includes('previewCommand("open_file", { path: file.path, raw: true })'));
+    assert.ok(units.includes('JSON.parse(response.content)'));
+    const openFile = main.slice(main.indexOf('if (action === "open_file")'));
+    const rawAt = openFile.indexOf('if (args.raw === true)');
+    assert.ok(rawAt > 0 && rawAt < openFile.indexOf('detectFileType(json)'));   // before any type guessing
+});
+
+test('the run report loads the saved file in a sandboxed frame, not an srcdoc copy', () => {
+    const view = extract('document.getElementById("viewRunReportBtn")', '\n});\n');
+    assert.ok(view.includes('frame.src = response.url;'));
+    assert.ok(view.includes('frame.setAttribute("sandbox", "allow-scripts")'));
+    assert.ok(!/\.srcdoc\s*=/.test(view));
+    assert.ok(!RENDERER.includes('function createEmbeddedRunReportHtml'));
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    assert.ok(main.includes('url: pathToFileURL(file).href'));
+    const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+    assert.match(html, /frame-src 'self'/);                          // file: frames from the app's own origin
 });

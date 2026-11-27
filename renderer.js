@@ -890,6 +890,15 @@ function getSelectedCodebaseName() {
     return insightsProjectName || pipelineCodebaseName();
 }
 
+// What a backend call about the insights project gets: the pipeline's full
+// folder path when it is that project (so its actions can use the folder),
+// otherwise the project name, which is all saved results are read by.
+function insightsCodebaseArgument() {
+    const name = getSelectedCodebaseName();
+    if (!name) return "";
+    return name === pipelineCodebaseName() ? selectedCodebasePath : name;
+}
+
 async function refreshInsightProjects() {
     const select = document.getElementById("insightsProjectSelect");
     const hint = document.getElementById("insightsProjectHint");
@@ -3215,7 +3224,7 @@ document.getElementById("viewConsistencyBtn")
     output.innerHTML = "";
 
     // Reads saved results only: no check is run and no model is called.
-    window.ConsistencyReviewScreen.open(output, { call: backendCall }, selectedCodebasePath);
+    window.ConsistencyReviewScreen.open(output, { call: backendCall }, insightsCodebaseArgument());
 
 });
 
@@ -3258,7 +3267,8 @@ document.getElementById("viewRunReportBtn")
     // A different Insights section or codebase may have been selected while IPC was pending.
     if (requestId !== insightsPanelRequest || codebaseName !== getSelectedCodebaseName()) return;
 
-    if (!response?.success || response.codebase !== codebaseName || typeof response.html !== "string") {
+    if (!response?.success || response.codebase !== codebaseName || typeof response.url !== "string"
+        || !response.url.startsWith("file:")) {
         renderRunReportEmpty(response?.error || "No run report is available for this codebase.");
         return;
     }
@@ -3275,16 +3285,12 @@ document.getElementById("viewRunReportBtn")
         }, "*");
     });
 
-    const embeddedHtml = createEmbeddedRunReportHtml(
-        response.html,
-        document.body.dataset.theme === "light" ? "light" : "dark"
-    );
-    if (!embeddedHtml) {
-        renderRunReportEmpty("This saved report could not be displayed because its document structure is invalid.");
-        return;
-    }
-
-    frame.srcdoc = embeddedHtml;
+    // The saved file itself, sandboxed (scripts only, its own origin-less
+    // context): it runs under its own Content-Security-Policy. An srcdoc copy
+    // would inherit this page's script-src 'self', which blocks the report's
+    // script and leaves it blank. The report detects the frame, hides its
+    // Back button and takes the theme from the message above.
+    frame.src = response.url;
     output.replaceChildren(frame);
 
 });
@@ -3302,33 +3308,6 @@ function renderRunReportEmpty(message) {
     detail.textContent = message;
     state.append(title, detail);
     output.replaceChildren(state);
-}
-
-function createEmbeddedRunReportHtml(reportHtml, theme) {
-    // The report's own CSP runs only its own script, matched by hash, so nothing
-    // here may add or change a <script>. Marking <html> is enough: the report's
-    // script then hides its back button, routes its links in the page and
-    // listens for the theme message.
-    const htmlTag = /<html(?=[\s>])/i.exec(reportHtml);
-    const headEnd = reportHtml.toLowerCase().indexOf("</head>");
-    if (!htmlTag || headEnd < htmlTag.index) return null;
-    const tagEnd = htmlTag.index + htmlTag[0].length;
-
-    const htmlAttributes = ` data-checkpoint-embedded="true" data-checkpoint-theme="${theme}"`;
-    // A second policy can only narrow the report's own; it covers reports saved before they had one.
-    const headInjection = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
-<style>
-html[data-checkpoint-theme="dark"] { color-scheme: dark; --bg:#0d111a; --panel:#141a24; --text:#fff; --muted:#94a3b8; --line:rgba(255,255,255,.08); --accent:#e52b38; --accent-soft:rgba(229,43,56,.15); --code-bg:#101722; --ok:#86efac; --ok-bg:rgba(34,197,94,.15); --bad:#ff8a93; --bad-bg:rgba(229,43,56,.15); --warn:#fbbf24; --warn-bg:rgba(245,158,11,.15); --none:#94a3b8; --none-bg:rgba(148,163,184,.12); --flash:rgba(229,43,56,.2); }
-html[data-checkpoint-theme="light"] { color-scheme: light; --bg:#f1f4f8; --panel:#fff; --text:#172033; --muted:#475569; --line:rgba(15,23,42,.13); --accent:#d92332; --accent-soft:rgba(229,43,56,.1); --code-bg:#f7f9fc; --ok:#166534; --ok-bg:rgba(34,197,94,.12); --bad:#a51d29; --bad-bg:rgba(229,43,56,.1); --warn:#854d0e; --warn-bg:rgba(245,158,11,.13); --none:#64748b; --none-bg:rgba(100,116,139,.1); --flash:#fff4c2; }
-html[data-checkpoint-embedded="true"] body { min-width:0; background:var(--bg); color:var(--text); }
-html[data-checkpoint-embedded="true"] #report-back,
-html[data-checkpoint-embedded="true"] #report-back-help { display:none !important; }
-html[data-checkpoint-embedded="true"] .viewport { min-height:240px; max-height:560px; background:var(--code-bg); }
-html[data-checkpoint-embedded="true"] #tabs a:focus-visible,
-html[data-checkpoint-embedded="true"] .view-switch button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-</style>`;
-
-    return reportHtml.slice(0, tagEnd) + htmlAttributes + reportHtml.slice(tagEnd, headEnd) + headInjection + reportHtml.slice(headEnd);
 }
 
 document.getElementById("viewDisplaySummariesBtn")
@@ -3620,10 +3599,10 @@ document.getElementById("viewUnitTestsBtn").addEventListener("click", async () =
         unitTestPreviewPendingPaths.add(normalized);
         unitTestPreviewLoading = unitTestPreviewPendingPaths.size > 0;
         try {
-            const response = await window.electronAPI.previewCommand("open_file", { path: file.path });
-            if (!response?.success || !response.preview) return undefined;
-            const content = response.preview.content;
-            return typeof content === "string" ? JSON.parse(content) : content;
+            // raw: the file's own JSON, not the generic preview's guess at it.
+            const response = await window.electronAPI.previewCommand("open_file", { path: file.path, raw: true });
+            if (!response?.success || typeof response.content !== "string") return undefined;
+            return JSON.parse(response.content);
         } catch (error) {
             console.warn(`Could not read saved ${fileName}:`, error);
             return undefined;

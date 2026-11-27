@@ -255,18 +255,19 @@ def _not_saved(path, problem):
     return OutputRedactionError(f"{Path(path).name} was not saved: {problem}")
 
 
-def _write_atomically(path, text):
+def _write_atomically(path, text, newline=None):
     """
     Write text beside path, then swap it in, so an interrupted or failed
     write never leaves half a file. Text mode, as the writers this replaces
-    used: line endings follow the platform.
+    used: line endings follow the platform, unless newline is given ("\n"
+    writes the text's own line endings unchanged).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
 
     try:
-        with open(tmp, "x", encoding="utf-8") as file:
+        with open(tmp, "x", encoding="utf-8", newline=newline) as file:
             file.write(text)
         os.replace(tmp, path)
     except BaseException:
@@ -304,9 +305,12 @@ def save_json(path, data, keep=REFERENCE_KEYS, **dump_options):
     return report
 
 
-def save_text(path, text):
+def save_text(path, text, newline=None):
     """
     Save text to path with its secrets replaced, as save_json() does.
+
+    newline is passed to open(): "\n" keeps the text's line endings exactly
+    (needed when a hash of the text must still match, as in the run report).
 
     Returns the RedactionReport. Raises OutputRedactionError or OSError.
     """
@@ -320,5 +324,5 @@ def save_text(path, text):
     if problem is not None:
         raise _not_saved(path, problem)
 
-    _write_atomically(path, clean)
+    _write_atomically(path, clean, newline=newline)
     return report

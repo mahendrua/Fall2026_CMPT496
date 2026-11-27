@@ -1,5 +1,6 @@
 const { backendTestEnvironment } = require("./testRuntime");
 const { listInsightProjects } = require("./insightProjects");
+const { pathToFileURL } = require("node:url");
 const { app, BrowserWindow, ipcMain, shell, dialog, Menu, safeStorage } = require('electron');
 const { spawn } = require('child_process');
 const { randomUUID } = require('node:crypto');
@@ -1156,6 +1157,19 @@ registerProtectedHandler(
 
             const extension = path.extname(targetPath).toLowerCase();
 
+            // The Unit Tests view parses its JSON files itself. The generic
+            // preview below guesses a type from the content, and saved tests
+            // (whose items have a "rule") look like business rules to it, so
+            // it returned a formatted text summary the view could not parse.
+            if (args.raw === true) {
+                return {
+                    success: true,
+                    type: "file-content",
+                    path: targetPath,
+                    content: fs.readFileSync(targetPath, "utf8")
+                };
+            }
+
             if (extension === ".pdf") {
                 const result = {
                     success: true,
@@ -1967,7 +1981,11 @@ registerProtectedHandler("get-run-report-html", async (_event, codebaseName) => 
         return {
             success: true,
             codebase: folder,
-            html: fs.readFileSync(file, "utf8")
+            html: fs.readFileSync(file, "utf8"),
+            // View Insights loads the saved file in its sandboxed frame: a
+            // srcdoc frame inherits this window's script-src 'self' and the
+            // report's own script could never run.
+            url: pathToFileURL(file).href
         };
     } catch (error) {
         console.error("Could not read the selected codebase run report:", error);

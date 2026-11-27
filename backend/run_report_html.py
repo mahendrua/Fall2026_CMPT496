@@ -206,6 +206,16 @@ button.more:hover { text-decoration: underline; }
 
 .tile.alert .tile-value { color: var(--bad); }
 .plain { font-size: 15.5px; max-width: 75ch; }
+/* Inside Checkpoint (View Insights): Checkpoint's colours, chosen by the
+   theme message, and no "Back to Checkpoint" button. */
+html[data-checkpoint-theme="dark"] { color-scheme: dark; --bg:#0d111a; --panel:#141a24; --text:#fff; --muted:#94a3b8; --line:rgba(255,255,255,.08); --accent:#e52b38; --accent-soft:rgba(229,43,56,.15); --code-bg:#101722; --ok:#86efac; --ok-bg:rgba(34,197,94,.15); --bad:#ff8a93; --bad-bg:rgba(229,43,56,.15); --warn:#fbbf24; --warn-bg:rgba(245,158,11,.15); --none:#94a3b8; --none-bg:rgba(148,163,184,.12); --flash:rgba(229,43,56,.2); }
+html[data-checkpoint-theme="light"] { color-scheme: light; --bg:#f1f4f8; --panel:#fff; --text:#172033; --muted:#475569; --line:rgba(15,23,42,.13); --accent:#d92332; --accent-soft:rgba(229,43,56,.1); --code-bg:#f7f9fc; --ok:#166534; --ok-bg:rgba(34,197,94,.12); --bad:#a51d29; --bad-bg:rgba(229,43,56,.1); --warn:#854d0e; --warn-bg:rgba(245,158,11,.13); --none:#64748b; --none-bg:rgba(100,116,139,.1); --flash:#fff4c2; }
+html[data-checkpoint-embedded="true"] body { min-width:0; background:var(--bg); color:var(--text); }
+html[data-checkpoint-embedded="true"] #report-back,
+html[data-checkpoint-embedded="true"] #report-back-help { display:none !important; }
+html[data-checkpoint-embedded="true"] .viewport { min-height:240px; max-height:560px; background:var(--code-bg); }
+html[data-checkpoint-embedded="true"] #tabs a:focus-visible,
+html[data-checkpoint-embedded="true"] .view-switch button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 </style>
 </head>
 <body>
@@ -1329,9 +1339,11 @@ button.more:hover { text-decoration: underline; }
   // view: every tab. The report opens on the business view; anything only a
   // developer would follow (a test, file, class, the diagram) switches over.
 
-  // View Insights shows the page inside Checkpoint, in a sandboxed frame, and
-  // marks <html> with data-checkpoint-embedded="true" (see "inside Checkpoint").
-  var EMBEDDED = document.documentElement.dataset.checkpointEmbedded === "true";
+  // View Insights shows the saved page inside Checkpoint, in a sandboxed
+  // frame (see "inside Checkpoint"). Older versions marked <html> with
+  // data-checkpoint-embedded="true"; being framed now means the same.
+  var EMBEDDED = document.documentElement.dataset.checkpointEmbedded === "true" || window.parent !== window;
+  if (EMBEDDED) document.documentElement.dataset.checkpointEmbedded = "true";
 
   var VIEW = "business";
   var DEV_ONLY = ["folders", "tests", "diagram"];
