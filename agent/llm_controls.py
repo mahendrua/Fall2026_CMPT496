@@ -173,6 +173,25 @@ def requests_per_minute(provider: str) -> int:
     return DEFAULT_RPM.get(provider, 0)
 
 
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
+
+
+def request_timeout_seconds() -> float | None:
+    """
+    How long one request to the AI provider may take before it is abandoned
+    (CHECKPOINT_REQUEST_TIMEOUT_SECONDS; 0 = no limit). Without a limit a
+    request the provider never answers blocks the run forever.
+    """
+    value = setting("CHECKPOINT_REQUEST_TIMEOUT_SECONDS")
+    if value is not None:
+        try:
+            seconds = float(value)
+            return seconds if seconds > 0 else None
+        except ValueError:
+            pass
+    return float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+
+
 def reset_run_state() -> None:
     """Start of a command: a new run may try again after a daily-quota stop."""
     BREAKER.reset()

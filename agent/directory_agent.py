@@ -4,7 +4,11 @@ from agent.states.directory_agent_state import DirectoryGraphState
 from agent.structured_output.directory_output import DirectoryOutput, ContextAnalysisOutput, JudgementOutput, BusinessRulesOutput
 from langgraph.graph import StateGraph, START, END
 from agent import llm_controls
-from agent.llm import llm_for_stage, make_llm
+from agent.llm import DailyLimitError, RateLimitTimeoutError, RequestTimeoutError, llm_for_stage, make_llm
+
+# Failures of the AI provider itself: the step cannot do its job, so they are
+# raised (and reported by the command) rather than saved as an error summary.
+PROVIDER_FAILURES = (DailyLimitError, RateLimitTimeoutError, RequestTimeoutError)
 from agent.llm_controls import record_event
 from agent.file_summary_grounding import filter_directory_business_rules_against_source
 from agent.crawl_config import is_source_file, prune
@@ -709,6 +713,8 @@ class DirectoryAgent:
             return {
                 "directory_summary": output
             }
+        except PROVIDER_FAILURES:
+            raise
         except Exception as e:
             progress(f"Error during summarization: {e}")
             logger.error(f"Error during summarization: {e}")
@@ -819,6 +825,8 @@ Show how the parts connect and the overall shape of the system, not just what ea
             }
             
         
+        except PROVIDER_FAILURES:
+            raise
         except Exception as e:
             progress(f"Error during summarization: {e}")
             logger.error(f"Error during summarization: {e}")
@@ -1128,6 +1136,8 @@ Show how the parts connect and the overall shape of the system, not just what ea
                 "accumulated_business_rules": {current_dir: output}
             }
 
+        except PROVIDER_FAILURES:
+            raise
         except Exception as e:
             progress(f"Error during business rules extraction for {state['current_directory']}: {e}")
             logger.error(f"Error during business rules extraction for {state['current_directory']}: {e}")
@@ -1332,6 +1342,8 @@ Show how the parts connect and the overall shape of the system, not just what ea
                 "directory_summary": refined_summary,
                 "refinement_attempts": current_attempts
             }
+        except PROVIDER_FAILURES:
+            raise
         except Exception as e:
             progress(f"Error during summary refinement: {e}")
             logger.error(f"Error during summary refinement: {e}")

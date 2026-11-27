@@ -95,6 +95,29 @@ class DailyLimitError(RuntimeError):
     """The key's daily quota is used up or it is out of credit."""
 
 
+class RequestTimeoutError(RuntimeError):
+    """The provider did not answer a request in time, even after a retry."""
+
+
+# A request that timed out is tried this many more times before the run stops.
+MAX_TIMEOUT_RETRIES = 1
+TIMEOUT_ERROR_NAMES = {"ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "Timeout",
+                       "TimeoutException", "APITimeoutError", "TimeoutError", "DeadlineExceeded"}
+
+
+def _is_timeout(exc):
+    return any(type(link).__name__ in TIMEOUT_ERROR_NAMES for link in _chain(exc))
+
+
+def _timeout_error(model, label, attempts, exc):
+    seconds = getattr(model, "timeout", None) or getattr(model, "request_timeout", None)
+    within = f"within {float(seconds):.0f} seconds " if seconds else ""
+    return RequestTimeoutError(
+        f"{label} did not answer {within}({attempts} attempts), so the step stopped. Check your "
+        "connection and try again, or raise CHECKPOINT_REQUEST_TIMEOUT_SECONDS in .env."
+    )
+
+
 class RateLimitTimeoutError(RuntimeError):
     """The provider kept refusing for the whole retry budget."""
 
@@ -303,7 +326,7 @@ def _retrying(base, label):
     provider = next((key for key, name in PROVIDER_NAMES.items() if name == label), None)
 
     def _generate(self, *args, **kwargs):
-        attempt, waited = 0, 0.0
+        attempt, waited, timeouts = 0, 0.0, 0
 
         while True:
             spacing = _before_request(label, provider)
@@ -313,6 +336,10 @@ def _retrying(base, label):
             try:
                 return base._generate(self, *args, **{**_REQUEST_OPTIONS.get(), **kwargs})
             except Exception as exc:
+                if _is_timeout(exc):
+                    timeouts += 1
+                    if timeouts > MAX_TIMEOUT_RETRIES:
+                        raise _timeout_error(self, label, timeouts, exc) from exc
                 wait, reason = _plan_retry(exc, attempt, waited, label)
 
             _announce(reason, wait, label)
@@ -320,7 +347,7 @@ def _retrying(base, label):
             attempt, waited = attempt + 1, waited + wait
 
     async def _agenerate(self, *args, **kwargs):
-        attempt, waited = 0, 0.0
+        attempt, waited, timeouts = 0, 0.0, 0
 
         while True:
             spacing = _before_request(label, provider)
@@ -330,6 +357,10 @@ def _retrying(base, label):
             try:
                 return await base._agenerate(self, *args, **{**_REQUEST_OPTIONS.get(), **kwargs})
             except Exception as exc:
+                if _is_timeout(exc):
+                    timeouts += 1
+                    if timeouts > MAX_TIMEOUT_RETRIES:
+                        raise _timeout_error(self, label, timeouts, exc) from exc
                 wait, reason = _plan_retry(exc, attempt, waited, label)
 
             _announce(reason, wait, label)
@@ -556,6 +587,9 @@ def build_chat_model(
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
+    if timeout is None and retry:
+        # Agent models: no request may wait forever (key checks pass their own).
+        timeout = llm_controls.request_timeout_seconds()
     if timeout is not None:
         kwargs["timeout"] = timeout
 
