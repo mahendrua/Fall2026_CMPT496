@@ -183,6 +183,24 @@ h2{
 
 
 
+.insights-project-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0 14px;
+}
+
+.insights-project-picker label {
+    font-size: 0.85rem;
+    opacity: 0.8;
+}
+
+.insights-project-hint {
+    font-size: 0.85rem;
+    opacity: 0.8;
+    margin: 0;
+}
+
 #viewPageSubHeader{
 
     font-size: 0.8rem;

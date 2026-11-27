@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld(
             { codebasePath }
         ),
 
+        listInsightProjects: () => ipcRenderer.invoke("list-insight-projects"),
+
         setAPIKey: (
             key
         ) => {

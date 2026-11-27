@@ -875,10 +875,50 @@ function normalizePath(p) {
     return p.replace(/\\/g, "/").replace(/\/+$|\\+$/g, "").toLowerCase();
 }
 
-function getSelectedCodebaseName() {
+function pipelineCodebaseName() {
     if (!selectedCodebasePath) return null;
     const parts = selectedCodebasePath.split(/[\\/]/).filter(Boolean);
     return parts.length ? parts[parts.length - 1] : null;
+}
+
+// The project View Insights shows: chosen in its Project list, which starts
+// on the pipeline's project. Saved results are read by project name, so after
+// a restart insights work without choosing the folder again.
+let insightsProjectName = null;
+
+function getSelectedCodebaseName() {
+    return insightsProjectName || pipelineCodebaseName();
+}
+
+async function refreshInsightProjects() {
+    const select = document.getElementById("insightsProjectSelect");
+    const hint = document.getElementById("insightsProjectHint");
+    let projects = [];
+    try {
+        const response = await window.electronAPI.listInsightProjects();
+        projects = response?.success ? response.projects || [] : [];
+    } catch (error) {
+        console.warn("Could not list projects with saved results:", error);
+    }
+    const current = pipelineCodebaseName();
+    if (current && !projects.includes(current)) projects = [current, ...projects];
+
+    select.innerHTML = "";
+    for (const name of projects) {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        select.appendChild(option);
+    }
+    // The pipeline's project first, then the one viewed last, then the first listed.
+    const preferred = [current, insightsProjectName, projects[0]].find(name => name && projects.includes(name)) || null;
+    insightsProjectName = preferred;
+    if (preferred) select.value = preferred;
+    select.disabled = projects.length === 0;
+    hint.textContent = projects.length === 0
+        ? "No saved results yet. Run an analysis from the pipeline page first."
+        : "";
+    hint.classList.toggle("hidden", projects.length !== 0);
 }
 
 function enterInsightFolder(targetPath) {
@@ -2620,6 +2660,7 @@ document.getElementById("loadingOpenReviewBtn").addEventListener("click", () => 
     document.getElementById("loadingOpenReviewBtn").classList.add("hidden");
 
     showPage('mainViewPage');
+    refreshInsightProjects();
     showButtons("viewConsistencyBtns");
     const output = document.getElementById("viewDisplayOutputBox");
     output.innerHTML = "";
@@ -3094,9 +3135,16 @@ document.getElementById('mainViewBtn')
         showPage('mainViewPage');
         showButtons("mainViewBtns");
         document.getElementById("viewDisplayOutputBox").innerHTML = "";
+        refreshInsightProjects();
         refreshErrorLog();
 
     });
+
+document.getElementById("insightsProjectSelect").addEventListener("change", (event) => {
+    insightsProjectName = event.target.value || null;
+    showButtons("mainViewBtns");
+    document.getElementById("viewDisplayOutputBox").innerHTML = "";
+});
 
 document.getElementById("viewGuiTestingReportsBtn").addEventListener("click", async () => {
     showButtons("viewGuiReportsBtns");
@@ -3146,13 +3194,6 @@ document.getElementById("viewDisplaySourcesBtn")
             }
         );
     }
-
-    runPreviewCommand(
-        "files",
-        {
-            path: rootPath
-        }
-    );
 
 });
 
@@ -3354,7 +3395,8 @@ document.getElementById("viewDisplayBusinessRulesBtn").addEventListener("click",
 
     const output = document.getElementById("viewDisplayOutputBox");
     const requestId = ++businessRulesRequest;
-    const codebasePath = selectedCodebasePath;
+    // The main process reads BR_agent_output/<name>; a name is enough.
+    const codebasePath = getSelectedCodebaseName();
     output.innerHTML = "";
 
     const title = document.createElement("h2");
@@ -3382,7 +3424,7 @@ document.getElementById("viewDisplayBusinessRulesBtn").addEventListener("click",
         response = { success: false, error: error.message || "Could not load business rules." };
     }
 
-    if (requestId !== businessRulesRequest || codebasePath !== selectedCodebasePath) return;
+    if (requestId !== businessRulesRequest || codebasePath !== getSelectedCodebaseName()) return;
     output.innerHTML = "";
     output.appendChild(title);
 

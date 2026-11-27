@@ -1,4 +1,5 @@
 const { backendTestEnvironment } = require("./testRuntime");
+const { listInsightProjects } = require("./insightProjects");
 const { app, BrowserWindow, ipcMain, shell, dialog, Menu, safeStorage } = require('electron');
 const { spawn } = require('child_process');
 const { randomUUID } = require('node:crypto');
@@ -1332,6 +1333,11 @@ registerProtectedHandler(
         }
     }
 );
+
+registerProtectedHandler("list-insight-projects", async () => ({
+    success: true,
+    projects: listInsightProjects(backendOutputDir)
+}));
 
 registerProtectedHandler("get-business-rules", async (_event, request) => {
     const codebaseName = path.basename(String(request?.codebasePath || ""));
