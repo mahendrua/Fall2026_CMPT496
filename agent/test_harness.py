@@ -441,16 +441,18 @@ def ensure_test_project(test_dir, codebase_path, codebase_name):
     Create the xUnit project outside the codebase and reference its primary
     project explicitly, keeping the test project isolated from build settings.
     """
-    if not Path(test_dir).is_dir():
+    project_file = Path(test_dir) / f"{codebase_name}.Tests.csproj"
+    if not project_file.is_file():
         progress("Creating test project...")
-        subprocess.run(
-            ["dotnet", "new", "xunit", "-o", test_dir],
+        # --force: the folder may already hold leftovers from an earlier run
+        result = subprocess.run(
+            ["dotnet", "new", "xunit", "-o", test_dir, "--force"],
             capture_output=True,
             text=True,
-            check=True,
         )
+        if result.returncode != 0:
+            raise RuntimeError(f"dotnet new failed: {(result.stderr or result.stdout).strip()}")
 
-    project_file = Path(test_dir) / f"{codebase_name}.Tests.csproj"
     if not project_file.is_file():
         raise FileNotFoundError(f"Generated test project was not created: {project_file}")
 

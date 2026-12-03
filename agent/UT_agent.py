@@ -1012,7 +1012,7 @@ class UTAgent:
                 codebase_path,
                 codebase_name,
                 codebase_dir,
-                fix= None,#make_fixer(self.llm, context_for),
+                fix=make_fixer(self.llm, context_for),
                 loop=self._loop,
             )
 
