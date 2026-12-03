@@ -256,9 +256,37 @@ def _quote(text):
     return re.sub(r"[\"\[\]\r\n\t]", " ", str(text)).strip()
 
 
-VISIBILITY = {"public": "+", "private": "-", "protected": "#"}
+VISIBILITY = {"public": "+", "private": "-", "protected": "#", "package": "~"}
 # Public members first when a box is cut short.
-VISIBILITY_ORDER = {"public": 0, "protected": 1, None: 2, "private": 3}
+VISIBILITY_ORDER = {"public": 0, "protected": 1, "package": 2, None: 2, "private": 3}
+
+# Visibility is stored as the source language writes it (Public, pub,
+# pub(crate), internal, fileprivate, protected internal, ...). These are the
+# UML kinds each one is drawn as; anything else is drawn with no symbol.
+_VISIBILITY_WORDS = {
+    "public": "public", "pub": "public", "export": "public", "exported": "public", "open": "public",
+    "private": "private", "fileprivate": "private", "file": "private",
+    "protected": "protected",
+    "internal": "package", "package": "package", "package-private": "package",
+    "package private": "package", "default": "package", "friend": "package",
+}
+
+
+def uml_visibility(raw):
+    """The UML kind (public/private/protected/package) for a stored visibility, or None."""
+    if not isinstance(raw, str):
+        return None
+    text = re.sub(r"\s+", " ", raw.strip().lower())
+    if not text:
+        return None
+    if text in _VISIBILITY_WORDS:
+        return _VISIBILITY_WORDS[text]
+    if text.startswith("pub("):                       # Rust pub(crate), pub(super), pub(in path)
+        return "package"
+    words = text.split(" ")
+    if "protected" in words:                          # protected internal / private protected
+        return "protected"
+    return _VISIBILITY_WORDS.get(words[0])
 
 
 def _member_text(text):
@@ -271,7 +299,7 @@ def _member_text(text):
 def _uml_member(member, text):
     """'+name : Type' or '{static} -name(Type x) : Result'."""
     prefix = "{static} " if member.get("is_static") else ""
-    return prefix + VISIBILITY.get(member.get("visibility"), "") + text
+    return prefix + VISIBILITY.get(uml_visibility(member.get("visibility")), "") + text
 
 
 def member_lines(node):
@@ -289,7 +317,7 @@ def member_lines(node):
             name = _member_text(prop.get("name"))
             if name:
                 text = name + (f" : {_member_text(prop['type'])}" if prop.get("type") else "")
-                items.append((VISIBILITY_ORDER.get(prop.get("visibility"), 2), _uml_member(prop, text)))
+                items.append((VISIBILITY_ORDER.get(uml_visibility(prop.get("visibility")), 2), _uml_member(prop, text)))
         for method in node["methods"]:
             name = _member_text(method.get("name"))
             if name:
@@ -297,7 +325,7 @@ def member_lines(node):
                 text = f"{name}({params})"
                 if method.get("return_type") and not method.get("is_constructor"):
                     text += f" : {_member_text(method['return_type'])}"
-                items.append((VISIBILITY_ORDER.get(method.get("visibility"), 2), _uml_member(method, text)))
+                items.append((VISIBILITY_ORDER.get(uml_visibility(method.get("visibility")), 2), _uml_member(method, text)))
 
     items = [(rank, line) for rank, line in items if line]
     if len(items) <= MEMBERS_PER_CLASS:

@@ -23,6 +23,11 @@ import requests
 from pathlib import Path
 from backend.progress_logging import progress, pipeline_progress
 
+from lsp.collector import collect_codebase_context_sync
+from lsp.context_storage import save_codebase_context, load_codebase_context, ContextStorageError, StaleContextError
+from lsp.symbols import lsp_enabled
+
+
 # ---------------------------------------------------------
 # Logging Configuration 
 # ---------------------------------------------------------
@@ -61,6 +66,9 @@ from backend import consistency_review
 from src.build_database import build_database
 from src.build_database_JSON import build_database as build_summary_database
 
+from backend.run_protection import protected_run
+from utils.output_redaction import safe_text
+
 from utils.uml_json_to_pdf import (
     build_report as uml_build_report,
     parse_args as uml_parse_args,
@@ -78,6 +86,75 @@ def skipped_diagrams_message(skipped):
         f"diagram text: {', '.join(skipped)}. Everything else was created, "
         "and the PDF marks where each skipped diagram would be."
     )
+
+
+LSP_OFF_MESSAGE = (
+    "Code navigation (LSP) is off, so no LSP context was created. To turn it "
+    "on, add CHECKPOINT_LSP=on to .env and install the language server for "
+    "the project's language (see lsp/README.md)."
+)
+
+LSP_MISSING_MESSAGE = (
+    "Note: code navigation (LSP) is on, but no LSP context has been created for "
+    "this project, so this step continues without it. Run \"Create LSP Context\" "
+    "first to include it."
+)
+
+# Per-file LSP warnings shown on the Complete screen; the rest are counted.
+MAX_LSP_WARNINGS_SHOWN = 5
+
+
+def lsp_warning_message(warnings):
+    """The collection's warnings in a few lines, for the Complete screen."""
+    shown = list(warnings[:MAX_LSP_WARNINGS_SHOWN])
+    if len(warnings) > len(shown):
+        shown.append(f"... and {len(warnings) - len(shown)} more.")
+    return "Code navigation (LSP) warnings:\n" + "\n".join(shown)
+
+
+def load_lsp_context(codebase):
+    """
+    The saved LSP context for an agent step, or None.
+
+    None when CHECKPOINT_LSP is off, even if context was saved while it was
+    on, so turning LSP off stops every step from using it. A saved context
+    that cannot be read, or whose source files changed since it was made
+    (lsp/freshness.py), is a warning, never a failed step: the step carries
+    on without LSP context. It is not refreshed here, because refreshing
+    starts language servers; the "Create LSP Context" step does that.
+    """
+    if not lsp_enabled():
+        return None
+
+    try:
+        context = load_codebase_context(codebase)
+    except StaleContextError as exc:
+        progress(f"Warning: {exc} This step continues without LSP context.")
+        return None
+    except ContextStorageError as exc:
+        progress(f"Warning: Could not load LSP context: {exc}")
+        return None
+    if context is None:
+        progress(LSP_MISSING_MESSAGE)
+    return context
+
+
+RAG_PIPELINES = ("simple", "adaptive", "corrective")
+
+
+def rag_pipeline_name(rag_pipeline):
+    """
+    The retrieval pipeline the test agents should use: simple, adaptive or
+    corrective. Missing means simple (the full pipeline and older callers do
+    not choose one); anything else is a mistake in the request.
+    """
+    name = str(rag_pipeline or "simple").strip().lower()
+    if name not in RAG_PIPELINES:
+        raise ValueError(
+            f"Unknown RAG pipeline '{rag_pipeline}'. "
+            f"Choose one of: {', '.join(RAG_PIPELINES)}."
+        )
+    return name
 
 
 def test_run_result(test_run, **extra):
@@ -140,6 +217,8 @@ from backend.token_usage import (
     emit_stage_total,
     track_command,
     status_code,
+    current_run_redactions,
+    current_run_log_path,
     RUN_LOG_NAME,
 )
 
@@ -194,8 +273,11 @@ class Commands:
         start = time.perf_counter()
 
         # Times this command into last_run_log.json: the outermost command is
-        # the run, the commands it calls are its stages.
-        with track_command(
+        # the run, the commands it calls are its stages. The protected run
+        # remembers the secrets the run finds, so its outputs and errors are
+        # cleaned of them even where they appear without context, and keeps
+        # it out of LangSmith tracing (T-078); stages share the run's.
+        with protected_run(), track_command(
             self.app_dir,
             self.current_codebase_name,
             command_name,
@@ -241,7 +323,9 @@ class Commands:
                     "command": command_name,
                     "elapsed": round(elapsed, 2),
                     "individualStep": individualStep,
-                    "error": str(exc),
+                    # Cleaned here, inside the run's scope: the pipeline
+                    # passes it on as a step failure and a warning.
+                    "error": safe_text(str(exc)),
                     "error_code": status_code(exc),
                 }
         
@@ -439,7 +523,7 @@ class Commands:
     # Estimation Commands
     # -----------------------------------------------------
 
-    def estimate_tokens(self, codebase: str, individualStep = True):
+    def estimate_tokens(self, codebase: str, individualStep = True, rag_pipeline: str = "simple"):
         """
         Estimate token usage for a full pipeline run without calling any LLM.
         """
@@ -447,7 +531,7 @@ class Commands:
         def task():
             progress("Estimating token usage...")
 
-            result = estimate_pipeline(codebase, app_dir=self.app_dir)
+            result = estimate_pipeline(codebase, app_dir=self.app_dir, rag_pipeline=rag_pipeline)
 
             # _run_command only marks a command failed when it raises, so a
             # returned failure dict would surface as success to the frontend.
@@ -507,7 +591,10 @@ class Commands:
 
         def task():
             progress("Generating file summaries...")
-            result = FileSummaryAgent().run(codebase)
+
+            lsp_context = load_lsp_context(codebase)
+
+            result = FileSummaryAgent().run(codebase,lsp_context=lsp_context)
             failed = result.get("failed_files") or []
             if failed:
                 result["warning"] = failed_summaries_message(failed, result.get("total_number_of_files"))
@@ -523,6 +610,76 @@ class Commands:
     # Summary / Agent Commands
     # -----------------------------------------------------
 
+    def generate_lsp_context(self, codebase: str, individualStep=True):
+        """
+        Collect and save LSP context for the codebase, when CHECKPOINT_LSP is on.
+
+        LSP is optional, so this step never stops the full pipeline:
+        - off: skipped. The "Create LSP Context" button says how to turn it
+          on; the full pipeline skips it quietly. It is never turned on here.
+        - on, but no server could be used: succeeds with a warning saying why.
+        - on, and the context cannot be saved: the button reports a failure;
+          the full pipeline carries on without LSP context, with a warning.
+        """
+
+        def task():
+            if not lsp_enabled():
+                progress("Code navigation (LSP) is off; skipping LSP context.")
+                result = {
+                    "success": True,
+                    "message": LSP_OFF_MESSAGE,
+                    "lsp_enabled": False,
+                    "skipped": True,
+                    "files_collected": 0,
+                    "languages": [],
+                    "warnings": [],
+                }
+                # Only a click on the button asked for LSP: say why nothing
+                # happened. A full run with LSP off is the normal case.
+                if individualStep:
+                    result["warning"] = LSP_OFF_MESSAGE
+                return result
+
+            progress("Generating LSP context...")
+
+            # Collect LSP information from the codebase.
+            context = collect_codebase_context_sync(codebase, enabled=True)
+
+            result = {
+                "success": True,
+                "lsp_enabled": True,
+                "skipped": False,
+                "files_collected": len(context.files),
+                "languages": sorted(context.languages),
+                "warnings": context.warnings,
+            }
+
+            # Save the collected context for use by other agents.
+            try:
+                result["context_file"] = str(save_codebase_context(context))
+            except ContextStorageError as exc:
+                if individualStep:
+                    raise
+                message = f"LSP context could not be saved, so the run continued without it: {exc}"
+                progress(f"Warning: {message}")
+                return dict(result, message=message, warning=message)
+
+            if context.files:
+                result["message"] = f"Collected LSP context for {len(context.files)} file(s)."
+            else:
+                result["message"] = "No LSP context was collected."
+
+            if context.warnings:
+                result["warning"] = lsp_warning_message(context.warnings)
+
+            return result
+
+        return self._run_command(
+            "generate_lsp_context",
+            task,
+            individualStep=individualStep
+        )
+    
     def generate_directory_summaries(self, codebase: str, individualStep = True):
         """
         Generate directory-level summaries.
@@ -532,8 +689,11 @@ class Commands:
         """
 
         def task():
+
+            lsp_context = load_lsp_context(codebase)
+
             progress("Generating directory summaries...")
-            return DirectoryAgent().run(codebase)
+            return DirectoryAgent().run(codebase, lsp_context=lsp_context)
 
         return self._run_command(
             "generate_directory_summaries",
@@ -590,9 +750,13 @@ class Commands:
                 f"({len(candidates)} after merging exact duplicates)."
             )
 
+
+            lsp_context = load_lsp_context(codebase)
+
             BRAgent().run(
                 candidates,
-                codebase_name
+                codebase_name,
+                lsp_context=lsp_context
             )
 
             result = {
@@ -625,7 +789,8 @@ class Commands:
         selected_rules: list,
         rag_pipeline: str,
         validated_rules_path: str = None,
-        individualStep = True
+        individualStep = True,
+        rag_pipeline: str = "simple"
     ):
         """
         Generate unit tests from validated rules.
@@ -684,11 +849,15 @@ class Commands:
             if not input_rules:
                 return no_rules_result("unit")
 
+
+            lsp_context = load_lsp_context(codebase)
+
             final_state = UTAgent().run(
                 input_rules,
                 codebase_name,
                 str(codebase_path),
-                rag_pipeline
+                rag_pipeline_name(rag_pipeline),
+                lsp_context=lsp_context
             )
 
             return test_run_result(final_state.get("test_run"))
@@ -788,10 +957,13 @@ class Commands:
             for test in raw_tests:
                 input_tests.append(UnitTest.model_validate(test))
 
+            lsp_context = load_lsp_context(codebase)
+
             final_state = UTVAgent().run(
                 input_tests,
                 codebase_name,
-                str(codebase_path)
+                str(codebase_path),
+                lsp_context=lsp_context
             )
 
             return test_run_result(final_state["test_run"])
@@ -811,7 +983,8 @@ class Commands:
         selected_rules: list,
         rag_pipeline: str,
         validated_rules_path: str = None,
-        individualStep=True
+        individualStep=True,
+        rag_pipeline: str = "simple"
     ):
         """
         Generate integration tests from validated business rules.
@@ -878,12 +1051,15 @@ class Commands:
 
             if not input_rules:
                 return no_rules_result("integration")
+            
+            lsp_context = load_lsp_context(codebase)
 
             result = ITAgent().run(
                 input_rules,
                 codebase_name,
                 str(codebase_path),
-                rag_pipeline
+                rag_pipeline_name(rag_pipeline),
+                lsp_context=lsp_context
             )
 
 
@@ -1296,6 +1472,9 @@ class Commands:
             / codebase_name
         )
 
+        # This run's own record, filled in by task(): the report must show
+        # this run, not whichever full run was logged last.
+        run_log = []
 
         def task():
 
@@ -1307,6 +1486,9 @@ class Commands:
 
             pipeline_progress("Building database...", 5)
             steps.append( self._require_success(self.build_database(str(codebase_path), False)))
+
+            pipeline_progress("Generating LSP context...", 15)
+            steps.append(self._require_success(self.generate_lsp_context(str(codebase_path), False)) )
 
             pipeline_progress("Generating file summaries...", 26)
             steps.append( self._require_success(self.generate_file_summaries(str(codebase_path), False)))
@@ -1321,10 +1503,10 @@ class Commands:
             steps.append( self._require_success(self.validate_business_rules(str(codebase_path), individualStep=False)))
 
             pipeline_progress("Generating unit tests...", 85)
-            steps.append( self._require_success(self.generate_unit_tests(str(codebase_path), [], rag_pipeline, individualStep=False)))
+            steps.append( self._require_success(self.generate_unit_tests(str(codebase_path), [], individualStep=False, rag_pipeline=rag_pipeline)))
 
             pipeline_progress("Generating integration tests...", 90)
-            steps.append(self._require_success(self.generate_integration_tests(str(codebase_path),[],rag_pipeline,individualStep=False)))
+            steps.append(self._require_success(self.generate_integration_tests(str(codebase_path), [], individualStep=False, rag_pipeline=rag_pipeline)))
 
             pipeline_progress("Generating UML report...", 95)
             steps.append( self._require_success(self.generate_all_uml(str(summary_directory), individualStep=False)))
@@ -1373,6 +1555,12 @@ class Commands:
             if warnings:
                 summary["warning"] = "\n\n".join(warnings)
 
+            # For the Complete screen (US-034): how many secret occurrences
+            # this run's AI requests had replaced, from this run's own record,
+            # now that its last call has finished. Counts only.
+            summary["redactions"] = current_run_redactions()
+            run_log.append(current_run_log_path())
+
             pipeline_progress("Pipeline Complete", 100)
             return summary
 
@@ -1387,9 +1575,10 @@ class Commands:
         # "Open Report" button opens it from the path in run_report.
         # Built after _run_command so the run log is finished and the report
         # shows the final numbers. It makes no AI calls, and a report problem
-        # only adds a warning: the run itself has already succeeded.
+        # only adds a warning: the run itself has already succeeded. Built
+        # from this run's own log, not the newest one on disk.
         if result["success"]:
-            report = write_run_report(codebase_path, self.app_dir)
+            report = write_run_report(codebase_path, self.app_dir, run_log_path=run_log[0] if run_log else None)
             summary = result["result"]
 
             if report["path"]:

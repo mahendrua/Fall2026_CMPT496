@@ -4,12 +4,11 @@ Python test-harness support for Checkpoint.
 Creates isolated pytest files outside the selected student codebase.
 """
 
+from utils.output_redaction import save_json
 import ast
 import hashlib
-import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,7 @@ import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from utils.tree_parse import LANGUAGE_DICT, parse_file
+from agent.harness_common import run_owned_tool
 
 PYTEST_TIMEOUT_SECONDS = 60
 
@@ -602,17 +602,12 @@ def persist_python_generated_tests(output_dir: str | Path, tests) -> tuple[list,
 
     def dump(value):
         if hasattr(value, "model_dump"):
-            return value.model_dump()
+            return value.model_dump(mode="json")
         return dict(value)
 
-    (folder / "unit_tests.json").write_text(
-        json.dumps([dump(test) for test in persistable], indent=2),
-        encoding="utf-8",
-    )
-    (folder / "dropped_generated_tests.json").write_text(
-        json.dumps(oversized, indent=2),
-        encoding="utf-8",
-    )
+    # Cleaned of secrets (T-078): the model's tests can repeat one.
+    save_json(folder / "unit_tests.json", [dump(test) for test in persistable])
+    save_json(folder / "dropped_generated_tests.json", oversized)
     return persistable, oversized
 
 
@@ -848,26 +843,16 @@ def run_tests(
     ]
 
     try:
-        process = subprocess.Popen(
+        # Shared with the other harnesses (agent/harness_common.py): pytest
+        # and everything it starts are stopped on timeout, on Windows too,
+        # where the old copy of this code stopped only pytest itself.
+        result = run_owned_tool(
             command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=_python_environment(codebase_path),
-            start_new_session=(os.name != "nt"),
+            timeout=timeout,
         )
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = result.stdout, result.stderr
     except subprocess.TimeoutExpired:
-        if os.name != "nt" and process.pid:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                process.kill()
-        else:
-            process.kill()
-        process.wait()
         return PythonTestRun(
             project_error=f"pytest exceeded the {timeout}-second timeout.",
         )
@@ -962,32 +947,19 @@ def check_tests(
 
 def write_results(run: PythonTestRun, output_dir: str, to_json) -> None:
     """Write Python test outcomes in the same JSON-style structure as C#."""
+    # Cleaned of secrets (T-078): tests quote code, and reasons quote
+    # compiler errors and test output.
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    (output_path / "validated_tests.json").write_text(
-        json.dumps([to_json(case) for case in run.kept], indent=2),
-        encoding="utf-8",
-    )
+    save_json(output_path / "validated_tests.json", [to_json(case) for case in run.kept])
 
-    (output_path / "discarded_tests.json").write_text(
-        json.dumps(
-            [
+    save_json(output_path / "discarded_tests.json", [
                 {**to_json(case), "reason": case.reason}
                 for case in run.dropped
-            ],
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+            ])
 
-    (output_path / "test_report.json").write_text(
-        json.dumps(
-            {
+    save_json(output_path / "test_report.json", {
                 **run.summary(),
                 "message": run.message(),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+            })

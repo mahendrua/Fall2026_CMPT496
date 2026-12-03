@@ -81,7 +81,7 @@ test('port/protocol discovery is restricted to local listening announcements and
 test('HTTP readiness accepts authentication and rejects host-blocking responses', async t => {
     const server = http.createServer((_req,res) => { res.writeHead(401); res.end('Sign in'); });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => server.close(resolve)));
+    t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
     const response = await probeHttp(`http://127.0.0.1:${server.address().port}`);
     assert.equal(response.status, 401);
 });
@@ -151,7 +151,7 @@ test('an explicitly occupied port is not reused or stopped', async t => {
         await assert.rejects(app.start(dir), /already occupied/);
         assert.equal((await probeHttp(`http://127.0.0.1:${server.address().port}`)).body, 'external service');
         assert.equal(app.active, null);
-    } finally { await new Promise(resolve=>server.close(resolve)); }
+    } finally { server.closeAllConnections(); await new Promise(resolve=>server.close(resolve)); }
 });
 
 test('literal backend listener ports and HTTPS are read without executing source', t => {

@@ -382,6 +382,7 @@
 
                 <section class="operations-category-card" aria-labelledby="operationsDatabaseTitle">
                     <h2 id="operationsDatabaseTitle"><span class="operations-category-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="7.5" ry="2.5"/><path d="M4.5 5v14c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5V5M4.5 12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5"/></svg></span>Database &amp; Summaries</h2>
+                    <button class="operation-task-button" id="createLSPContextBtn" type="button">Create LSP Context</button>
                     <button class="operation-task-button" id="createCodeDatabaseOnlyBtn" type="button">Create Code Database</button>
                     <button class="operation-task-button" id="createJSONSummariesOnlyBtn" type="button">Create JSON Summaries</button>
                     <button class="operation-task-button" id="createSummaryDatabasefromJSONOnlyBtn" type="button">Create Summary Database from JSON</button>
@@ -1286,6 +1287,15 @@
                 <div id="tokenMeterStages"></div>
             </div>
 
+            <div id="redactionSummary" class="hidden">
+                <div id="redactionSummaryTotal">
+                    <span id="redactionSummaryValue"></span>
+                    <span id="redactionSummaryLabel"></span>
+                </div>
+                <p id="redactionSummaryDetail"></p>
+                <p id="redactionSummaryNote"></p>
+            </div>
+
             <p id="loadingWarning" class="hidden"></p>
 
             <pre id="estimateOutput" class="hidden"></pre>
@@ -1308,6 +1318,7 @@
 
     <script src="command_requests.js"></script>
     <script src="consistency_review_model.js"></script>
+    <script src="redaction_summary.js"></script>
     <script src="consistency_review.js"></script>
     <script src="api_key_verify.js"></script>
     <script src="guiEventConnection.js"></script>

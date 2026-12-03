@@ -1,3 +1,4 @@
+const { backendTestEnvironment } = require("./testRuntime");
 const { app, BrowserWindow, ipcMain, shell, dialog, Menu, safeStorage } = require('electron');
 const { spawn } = require('child_process');
 const { randomUUID } = require('node:crypto');
@@ -2068,7 +2069,12 @@ function startPythonBackend(preserveErrors = false) {
             exePath,
             [],
             {
-                cwd: backendDir
+                cwd: backendDir,
+                // Node.js and Vitest for generated JavaScript tests (testRuntime.js).
+                env: {
+                    ...process.env,
+                    ...backendTestEnvironment({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, execPath: process.execPath })
+                }
             }
         );
 
@@ -2093,6 +2099,7 @@ function startPythonBackend(preserveErrors = false) {
                 cwd: __dirname,
                 env: {
                     ...process.env,
+                    ...backendTestEnvironment({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, execPath: process.execPath }),
                     PYTHONUNBUFFERED: "1"
                 }
             }

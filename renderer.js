@@ -56,6 +56,18 @@ let reviewTarget = null;
 // True between a pipeline click and the command being sent (a short delay).
 let pipelineStarting = false;
 
+// Page states for remembering next page after the choosePipelinePage
+let pipelineNextAction = null;
+// The page the pipeline choice was opened from, for its Back button.
+let pipelineReturnPage = null;
+
+function openPipelinePage(nextAction) {
+    pipelineNextAction = nextAction;
+    const visible = document.querySelector('.page:not(.hidden)');
+    pipelineReturnPage = visible && visible.id !== 'choosePipelinePage' ? visible.id : 'analysisPage';
+    showPage('choosePipelinePage');
+}
+
 // A new check replaces the saved result that unsaved review notes belong to,
 // so a run that would do so does not start; the user saves or discards first.
 function blockedByUnsavedReviews(codebasePath) {
@@ -468,7 +480,30 @@ function resetTokenMeter() {
         .textContent = "";
 
     showLoadingWarning(null);
-    clearCoverage();
+    showRedactionSummary(undefined, false);
+
+}
+
+
+// Shown on the Complete screen of a full pipeline run (US-034): how many
+// secret occurrences that run's AI requests had replaced, as the backend
+// recorded it for that run. redaction_summary.js decides the wording.
+function showRedactionSummary(redactions, visible = true) {
+
+    const box =
+        document.getElementById("redactionSummary");
+
+    if (!box) return;
+
+    box.classList.toggle("hidden", !visible);
+    if (!visible) return;
+
+    const shown = window.RedactionSummary.describe(redactions);
+
+    document.getElementById("redactionSummaryValue").textContent = shown.value;
+    document.getElementById("redactionSummaryLabel").textContent = shown.label;
+    document.getElementById("redactionSummaryDetail").textContent = shown.detail;
+    document.getElementById("redactionSummaryNote").textContent = shown.note;
 
 }
 
@@ -3828,6 +3863,21 @@ document.getElementById('tokenCalibrationBtn')
         });
     });
 
+document.getElementById('createLSPContextBtn')
+    .addEventListener('click', () => {
+
+        showLoading(
+            "LSP Context Creation",
+            "Preparing..."
+        );
+
+        runBackendCommand(
+            "generate_lsp_context",
+        {
+            codebase:selectedCodebasePath
+        });
+    });
+
 document.getElementById('createCodeDatabaseOnlyBtn')
     .addEventListener('click', () => {
 
@@ -3946,19 +3996,22 @@ document.getElementById('chooseBusinessRuleBackBtn')
 
 document.getElementById('runUnitTestGenerationOnlyBtn')
     .addEventListener('click', () => {
-
-        showPage('unitTestPage')
+        openPipelinePage(() => showPage('unitTestPage'));
     });
 
 document.getElementById('choosePipelinePageEnterBtn')
     .addEventListener('click', () => {
-        selectedPipeline = document.querySelector('input[name="pipeline"]:checked').value;
-        showPage('analysisPage')
+        const checked = document.querySelector('input[name="pipeline"]:checked');
+        selectedPipeline = checked ? checked.value : "simple";
+        const next = pipelineNextAction;
+        pipelineNextAction = null;
+        if (next) next();
     });
 
 document.getElementById('choosePipelinePageBackBtn')
     .addEventListener('click', () => {
-        showPage('codebasePipelinePage')
+        pipelineNextAction = null;
+        showPage(pipelineReturnPage || 'analysisPage');
     });
 
 document.getElementById('allValidatedRulesBtn')
@@ -3969,7 +4022,6 @@ document.getElementById('allValidatedRulesBtn')
             "Unit Test Generation",
             "Preparing..."
         );
-        showPage
         runBackendCommand(
             "generate_unit_tests",
             {
@@ -4083,19 +4135,21 @@ document.getElementById('runIntegrationTestGenerationOnlyBtn')
     .addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        showLoading(
-            "Integration Test Generation",
-            "Preparing..."
-        );
+        openPipelinePage(() => {
+            showLoading(
+                "Integration Test Generation",
+                "Preparing..."
+            );
+            runBackendCommand(
+                "generate_integration_tests",
+                {
+                    codebase:selectedCodebasePath,
+                    selected_rules: [],
+                    rag_pipeline: selectedPipeline
+                }
+            );
+        });
 
-        runBackendCommand(
-            "generate_integration_tests",
-            {
-                codebase:selectedCodebasePath,
-                selected_rules: [],
-                rag_pipeline: selectedPipeline
-            }
-        );
     });
 
 // Mutation testing: how many small code changes the passing unit tests
@@ -5523,6 +5577,7 @@ async function handleBackendResponse(response) {
         const review = window.ConsistencyReviewModel.pipelineReview(response.result.consistency_review);
 
         finishLoading(`${response.result.message || "Full pipeline completed"}. ${review.text}`);
+        showRedactionSummary(response.result.redactions);
         showLoadingWarning(response.result.warning);
         offerReview(reviewTarget ? reviewTarget.codebasePath : selectedCodebasePath, review.checkId);
         showReportButton(response.result.run_report);

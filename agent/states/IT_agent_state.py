@@ -6,8 +6,9 @@ structured state passed between nodes in the LangGraph execution graph.
 """
 
 from typing import TypedDict, Annotated, Any
-from agent.structured_output.IT_output import ValidatedRule, IntegrationTest, WorkflowGroup, CorrectorOutput, AdaptorOutput
+from agent.structured_output.IT_output import ValidatedRule, IntegrationTest, WorkflowGroup, CorrectorOutput, AdaptiveDecision
 from operator import add
+from lsp.context import CodebaseContext
 
 
 class ITGraphState(TypedDict):
@@ -60,14 +61,15 @@ class ITGraphState(TypedDict):
         TestRun from agent/test_harness.py: which integration tests were kept, repaired,
         dropped, passed and failed. Set by the runner node.
     """
+    target_language: str
     validated_rules: list[ValidatedRule]
     integration_tests: list[IntegrationTest]
-    workflow_contexts: dict[int, dict]
+    workflow_contexts: dict[str, dict]
     workflow_groups: list[WorkflowGroup]
     rag_pipeline: str
-    adaptive_decision: AdaptorOutput
+    # Adaptive RAG: one decision per workflow, keyed by workflow_name.
+    adaptive_decisions: dict[str, AdaptiveDecision]
     corrective_decisions: dict[str, CorrectorOutput]
-    adaptor_decision: str
     test_imports: set
     test_path: str
     codebase_k: int
@@ -78,3 +80,4 @@ class ITGraphState(TypedDict):
     codebase_path: str
     output_directory: str
     test_run: Any
+    lsp_context: CodebaseContext | None

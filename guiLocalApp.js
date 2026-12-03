@@ -5,7 +5,7 @@ const path = require("path");
 const { promisify } = require('node:util');
 const adapters = require('./guiAppAdapters');
 const { diagnoseResponse } = require('./gui-runner/connectivity.cjs');
-const { ownsListeningPort } = require('./guiAppProcess');
+const { ownsListeningPort, defaultProcessControl } = require('./guiAppProcess');
 
 const STARTUP_TIMEOUT_MS = 120000;
 const MAX_LOG_BYTES = 32 * 1024;
@@ -221,9 +221,13 @@ async function waitForHttp(run, timeoutMs) {
 }
 
 class LocalGuiApp {
-    constructor(onEvent = () => {}) {
+    constructor(onEvent = () => {}, { processControl = defaultProcessControl } = {}) {
         this.onEvent = onEvent;
         this.active = null;
+        // How app processes are listed and stopped; tests pass fakes.
+        this.processControl = processControl;
+        this.stopGraceMs = 5000;     // Unix: SIGTERM, then SIGKILL after this
+        this.stopTimeoutMs = 10000;  // then give up waiting and release the pipes
     }
 
     async start(directory, { applicationId = null, timeoutMs = STARTUP_TIMEOUT_MS } = {}) {
@@ -266,6 +270,9 @@ class LocalGuiApp {
         if (this.startVersion !== version) throw new Error('Local application startup cancelled.');
         const command = shellManager ? (process.env.ComSpec || 'cmd.exe') : plan.command;
         const argsForCommand = shellManager ? ['/d', '/s', '/c', `${plan.command} ${plan.args.join(' ')}`] : plan.args;
+        // Every process the app starts is created after this moment; the
+        // Windows orphan sweep uses it so it can never match older processes.
+        const startedAt = Date.now() - 1000;
         const child = spawn(command, argsForCommand, {
             cwd: appDirectory,
             env: { ...createAppEnvironment(port, framework), ...(project.runtime === 'static' ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
@@ -275,6 +282,7 @@ class LocalGuiApp {
         });
         const run = {
             child,
+            startedAt,
             appDirectory,
             port,
             framework,
@@ -370,30 +378,46 @@ class LocalGuiApp {
             return true;
         }
 
-        if (process.platform === "win32" && run.child.pid) {
-            await new Promise((resolve, reject) => {
-                const killer = spawn("taskkill.exe", ["/PID", String(run.child.pid), "/T", "/F"], {
-                    windowsHide: true,
-                    stdio: "ignore"
-                });
-                killer.once("error", reject);
-                killer.once("close", code => {
-                    if (code === 0 || run.child.exitCode !== null || run.child.signalCode !== null) resolve();
-                    else reject(new Error(`Could not stop the local app process tree (taskkill exit code ${code}).`));
-                });
-            });
+        const control = this.processControl;
+        const exited = ms => {
+            let timer;
+            return Promise.race([
+                run.exitPromise.then(() => true),
+                new Promise(resolve => { timer = setTimeout(() => resolve(false), ms); })
+            ]).finally(() => clearTimeout(timer));
+        };
+
+        if (control.platform === "win32" && run.child.pid) {
+            // Record the tree while it is intact, so processes taskkill misses
+            // can still be traced back to this app afterwards.
+            let before = null;
+            try { before = await control.list(); } catch { before = null; }
+            const code = await control.killTree(run.child.pid);
+            if (code !== 0 && run.child.exitCode === null && run.child.signalCode === null) {
+                throw new Error(`Could not stop the local app process tree (taskkill exit code ${code}).`);
+            }
+            try {
+                const stopped = await control.stopOrphans(run.child.pid, run.startedAt ?? 0, before, { list: control.list, kill: control.killTree });
+                if (stopped.length) this.onEvent({ type: 'local_app_status', message: `Stopped ${stopped.length} leftover app process(es).` });
+            } catch { /* best effort: the wait below still bounds the stop */ }
         } else {
-            try { process.kill(-run.child.pid, 'SIGTERM'); } catch { run.child.kill('SIGTERM'); }
+            // The app runs in its own process group (detached), so this
+            // reaches everything it started and nothing else.
+            const signalGroup = signal => {
+                try { control.killGroup(run.child.pid, signal); } catch { try { run.child.kill(signal); } catch { /* already gone */ } }
+            };
+            signalGroup('SIGTERM');
+            if (!(await exited(this.stopGraceMs))) signalGroup('SIGKILL');
         }
 
-        let stopTimer;
-        try { await Promise.race([
-            run.exitPromise,
-            new Promise((_, reject) => { stopTimer = setTimeout(
-                () => reject(new Error("Timed out while stopping the local app process.")),
-                10000
-            ); })
-        ]); } finally { clearTimeout(stopTimer); }
+        if (!(await exited(this.stopTimeoutMs))) {
+            // Something outside the tree still holds the app's output pipes.
+            // Let go of them so Checkpoint (and its tests) are not kept alive.
+            run.child.stdout?.destroy();
+            run.child.stderr?.destroy();
+            run.child.unref?.();
+            throw new Error("Timed out while stopping the local app process.");
+        }
         if (this.active === run) this.active = null;
         return true;
     }

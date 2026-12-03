@@ -1,3 +1,4 @@
+
 {
   "name": "checkpoint",
   "version": "1.0.0",
@@ -6,6 +7,8 @@
   "type": "commonjs",
   "scripts": {
     "test": "node --test \"test/**/*.test.js\" \"test/*_test.js\"",
+    "test:vitest": "vitest run",
+    "test:vitest:watch": "vitest",
     "build:auth": "esbuild auth.js --bundle --format=iife --platform=browser --target=chrome120 --outfile=auth.bundle.js",
     "prestart": "npm run build:auth",
     "start": "electron .",
@@ -28,11 +31,15 @@
     "@firebase/app": "^0.16.4",
     "@firebase/auth": "^1.13.8",
     "dotenv": "^17.4.2",
+    "vitest": "^5.1.0",
     "yauzl": "^3.4.0"
   },
   "build": {
     "appId": "com.cmpt496.checkpoint",
     "productName": "Checkpoint",
+    "asarUnpack": [
+      "node_modules/**/*"
+    ],
     "win": {
       "target": "nsis",
       "icon": "assets/checkpoint.ico"

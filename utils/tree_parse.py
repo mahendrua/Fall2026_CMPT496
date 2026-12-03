@@ -11,7 +11,7 @@ from pathlib import Path
 from dataclasses import dataclass
 import os
 import sys
-from agent.crawl_config import prune
+from agent.crawl_config import BUILD_SCRIPT_SUFFIXES, prune
 
 # Consecutive Python module-level statements are packed until either bound
 # is exceeded, then a new module_body chunk starts at the next statement.
@@ -27,15 +27,90 @@ _PYTHON_MODULE_SKIP_TYPES = frozenset({
     "decorated_definition",
 })
 
+# C functions, including ones returning a pointer (`char *dup(...)`) or a
+# pointer to a pointer: their function_declarator sits inside one or two
+# pointer_declarators.
+C_FUNCTION_QUERY = """
+    (function_definition
+        declarator: (function_declarator declarator: (identifier) @name)) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (function_declarator declarator: (identifier) @name))) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (pointer_declarator
+                declarator: (function_declarator declarator: (identifier) @name)))) @chunk
+"""
+
+# TypeScript/TSX functions, methods, and functions assigned to a variable
+# (`const total = (items) => ...`, `const f = function () {...}`).
+#
+# Functions held in variables are matched only at the top level of a file
+# (exported or not): a helper declared inside another function is already
+# part of that function's chunk.
+_VARIABLE_FUNCTION = """
+        (variable_declarator
+            name: (identifier) @name
+            value: [(arrow_function) (function_expression)]) @chunk"""
+VARIABLE_FUNCTION_QUERY = f"""
+    (program (lexical_declaration {_VARIABLE_FUNCTION}))
+    (program (variable_declaration {_VARIABLE_FUNCTION}))
+    (export_statement declaration: (lexical_declaration {_VARIABLE_FUNCTION}))
+"""
+TS_FUNCTION_QUERY = """
+    (function_declaration name: (identifier) @name) @chunk
+    (method_definition name: (property_identifier) @name) @chunk
+""" + VARIABLE_FUNCTION_QUERY
+
+# C++ functions and methods: free functions, in-class methods
+# (field_identifier), out-of-class definitions (`Order::price`), destructors
+# and operators, also when they return a pointer or a reference.
+_CPP_NAME = "[(identifier) (field_identifier) (qualified_identifier) (destructor_name) (operator_name)] @name"
+CPP_FUNCTION_QUERY = f"""
+    (function_definition
+        declarator: (function_declarator declarator: {_CPP_NAME})) @chunk
+    (function_definition
+        declarator: (pointer_declarator
+            declarator: (function_declarator declarator: {_CPP_NAME}))) @chunk
+    (function_definition
+        declarator: (reference_declarator
+            (function_declarator declarator: {_CPP_NAME}))) @chunk
+"""
+
+_CPP = {
+    "name": "cpp",
+    "query": CPP_FUNCTION_QUERY,
+    "container_type": ("class_specifier", "struct_specifier"),
+    "property_type": None,
+    "import_query": "(preproc_include) @import",
+    "namespace_query": "(namespace_definition name: (_) @ns)",
+}
+
+# Kotlin functions; the name is the function's simple_identifier.
+_KOTLIN = {
+    "name": "kotlin",
+    "query": """
+        (function_declaration (simple_identifier) @name) @chunk
+    """,
+    "container_type": ("class_declaration", "object_declaration"),
+    "property_type": None,
+    "import_query": "(import_header) @import",
+    "namespace_query": "(package_header) @ns",
+}
+
 # Create language dictionary to associate file extensions with tree-sitter
 # language packs and desired S-expression queries for chunk extraction.
+
 LANGUAGE_DICT = {
+    # ---------------------------------------------------------
+    # C#
+    # ---------------------------------------------------------
     ".cs": {
         "name": "csharp",
         "query": """
             (method_declaration name: (identifier) @name) @chunk
             (constructor_declaration name: (identifier) @name) @chunk
-            (property_declaration name: (identifier) @name) @chunk
+            (property_declaration name: (_) @name) @chunk
         """,
         "container_type": "class_declaration",
         "property_type": "property_declaration",
@@ -45,18 +120,71 @@ LANGUAGE_DICT = {
             (file_scoped_namespace_declaration name: (_) @ns)
         """
     },
+
+    # ---------------------------------------------------------
+    # C
+    # ---------------------------------------------------------
+    ".c": {
+        "name": "c",
+        "query": C_FUNCTION_QUERY,
+        "container_type": "struct_specifier",
+        "property_type": None,
+        "import_query": "(preproc_include) @import",
+        "namespace_query": ""
+    },
+
+    ".h": {
+        "name": "c",
+        "query": C_FUNCTION_QUERY,
+        "container_type": "struct_specifier",
+        "property_type": None,
+        "import_query": "(preproc_include) @import",
+        "namespace_query": ""
+    },
+
+    # ---------------------------------------------------------
+    # JavaScript
+    # ---------------------------------------------------------
     ".js": {
         "name": "javascript",
         "query": """
             (function_declaration name: (identifier) @name) @chunk
             (method_definition name: (property_identifier) @name) @chunk
             (pair key: (property_identifier) @name) @chunk
-        """,
+        """ + VARIABLE_FUNCTION_QUERY,
         "container_type": "class_declaration",
         "property_type": "pair",
         "import_query": "(import_statement) @import",
-        "namespace_query": "" # JS has no namespaces, so this is left empty
+        "namespace_query": ""
     },
+
+    # ---------------------------------------------------------
+    # TypeScript
+    # ---------------------------------------------------------
+    ".ts": {
+        "name": "typescript",
+        "query": TS_FUNCTION_QUERY,
+        "container_type": "class_declaration",
+        "property_type": None,
+        "import_query": "(import_statement) @import",
+        "namespace_query": ""
+    },
+
+    # ---------------------------------------------------------
+    # TSX
+    # ---------------------------------------------------------
+    ".tsx": {
+        "name": "tsx",
+        "query": TS_FUNCTION_QUERY,
+        "container_type": "class_declaration",
+        "property_type": None,
+        "import_query": "(import_statement) @import",
+        "namespace_query": ""
+    },
+
+    # ---------------------------------------------------------
+    # Python
+    # ---------------------------------------------------------
     ".py": {
         "name": "python",
         "query": """
@@ -69,8 +197,66 @@ LANGUAGE_DICT = {
             (import_from_statement) @import
         """,
         "namespace_query": ""
-    }
+    },
+
+    # ---------------------------------------------------------
+    # Go
+    # ---------------------------------------------------------
+    ".go": {
+        "name": "go",
+        "query": """
+            (function_declaration name: (identifier) @name) @chunk
+            (method_declaration name: (field_identifier) @name) @chunk
+        """,
+        "container_type": None,
+        "property_type": None,
+        "import_query": "(import_declaration) @import",
+        "namespace_query": "(package_clause) @ns"
+    },
+
+    # ---------------------------------------------------------
+    # Rust
+    # ---------------------------------------------------------
+    ".rs": {
+        "name": "rust",
+        "query": """
+            (function_item name: (identifier) @name) @chunk
+        """,
+        "container_type": "impl_item",
+        "property_type": None,
+        "import_query": "(use_declaration) @import",
+        "namespace_query": ""
+    },
+
+    # ---------------------------------------------------------
+    # Java
+    # ---------------------------------------------------------
+    ".java": {
+        "name": "java",
+        "query": """
+            (method_declaration name: (identifier) @name) @chunk
+            (constructor_declaration name: (identifier) @name) @chunk
+        """,
+        "container_type": "class_declaration",
+        "property_type": None,
+        "import_query": "(import_declaration) @import",
+        "namespace_query": "(package_declaration) @ns"
+    },
+
+    # ---------------------------------------------------------
+    # C++ (indexing only: .h stays C, see testing_language for headers)
+    # ---------------------------------------------------------
+    ".cpp": _CPP,
+    ".cc": _CPP,
+    ".hpp": _CPP,
+
+    # ---------------------------------------------------------
+    # Kotlin (.kts scripts too; Gradle build scripts are skipped)
+    # ---------------------------------------------------------
+    ".kt": _KOTLIN,
+    ".kts": _KOTLIN,
 }
+
 
 @dataclass
 class CodeBundle:
@@ -165,7 +351,10 @@ def parse_dir(dirpath: str) -> list[CodeBundle]:
     for root, dirs, filenames in os.walk(pathway):
         prune(root, dirs)
         for name in filenames:
-            found.append(Path(root) / name)
+            # Gradle build scripts (build.gradle.kts) share Kotlin's .kts
+            # extension but configure the build, so they are not indexed.
+            if not name.lower().endswith(BUILD_SCRIPT_SUFFIXES):
+                found.append(Path(root) / name)
 
     # Parse all files
     extensions = LANGUAGE_DICT.keys()
@@ -173,7 +362,18 @@ def parse_dir(dirpath: str) -> list[CodeBundle]:
         for filepath in (p for p in found if p.suffix.lower() == ext):
             code_bytes = read_source_bytes(filepath)
             tree = parsers[ext].parse(code_bytes)
-            bundle = CodeBundle(path = filepath, content = code_bytes, tree = tree, language = LANGUAGE_DICT[ext]["name"])
+            language = LANGUAGE_DICT[ext]["name"]
+
+            # .h is shared by C and C++. It is read as C; a header that only
+            # parses as C++ (classes, namespaces, templates) is read as C++
+            # instead of being skipped for "syntax errors". Valid C headers
+            # never take this path.
+            if ext == ".h" and tree.root_node.has_error:
+                cpp_tree = parsers[".hpp"].parse(code_bytes)
+                if not cpp_tree.root_node.has_error:
+                    tree, language = cpp_tree, LANGUAGE_DICT[".hpp"]["name"]
+
+            bundle = CodeBundle(path = filepath, content = code_bytes, tree = tree, language = language)
             bundle_list.append(bundle)
 
     return bundle_list
@@ -208,6 +408,13 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
     
     ext = bundle.path.suffix.lower()
     config = LANGUAGE_DICT.get(ext)
+
+    # A .h header parsed as C++ (see parse_dir) uses the C++ queries.
+    if config is not None and config["name"] != bundle.language:
+        config = next(
+            (entry for entry in LANGUAGE_DICT.values() if entry["name"] == bundle.language),
+            None,
+        )
 
     if bundle.tree.root_node.has_error:
         print(
@@ -246,7 +453,31 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
         name_node = captures.get("name")[0]
 
         if chunk_node and name_node:
-            parent_container = get_container_name(chunk_node, config["container_type"])
+            if (
+                bundle.language == "go"
+                and chunk_node.type == "method_declaration"
+            ):
+                parent_container = get_go_method_receiver_name(chunk_node)
+            else:
+                parent_container = get_container_name(
+                    chunk_node,
+                    config["container_type"]
+                )
+
+            name = name_node.text.decode("utf-8")
+
+            # C++ out-of-class definitions (`int shop::Order::price()`) name
+            # their class in the qualifier, not by nesting: split it into the
+            # container (`shop::Order`) and the member (`price`).
+            if (
+                bundle.language == "cpp"
+                and name_node.type == "qualified_identifier"
+                and parent_container == "Global"
+            ):
+                scope, _, member = name.rpartition("::")
+                if scope and member:
+                    parent_container, name = scope, member
+
             code_text = bundle.content[chunk_node.start_byte:chunk_node.end_byte].decode("utf-8")
             
             # Handle Property Grouping
@@ -262,7 +493,7 @@ def get_chunks(bundle: CodeBundle) -> list[dict]:
 
             # Standard Chunk Extraction
             chunk = {
-                "name": name_node.text.decode("utf-8"),
+                "name": name,
                 "code": code_text,
                 "container": parent_container,
                 "file": str(bundle.path),
@@ -396,6 +627,44 @@ def _python_module_body_chunks(
     return chunks
 
 
+
+def get_go_method_receiver_name(node: Node) -> str:
+    """
+    Extract the receiver type from a Go method declaration.
+
+    Go methods are siblings of their type declarations in the AST,
+    so their enclosing struct cannot be identified through ancestors.
+    """
+    if node.type != "method_declaration":
+        return "Global"
+
+    # The receiver is the first parameter_list in a method declaration.
+    receiver = next(
+        (
+            child
+            for child in node.named_children
+            if child.type == "parameter_list"
+        ),
+        None,
+    )
+
+    if receiver is None:
+        return "Global"
+
+    def find_type_identifier(current: Node) -> str | None:
+        if current.type == "type_identifier":
+            return current.text.decode("utf-8")
+
+        for child in current.named_children:
+            result = find_type_identifier(child)
+            if result:
+                return result
+
+        return None
+
+    return find_type_identifier(receiver) or "Global"
+
+
 def get_container_name(node: Node, container_type: str) -> str:
     """!
     @brief Identifies the parent container name for a given AST node.
@@ -416,7 +685,9 @@ def get_container_name(node: Node, container_type: str) -> str:
     current = node.parent
     
     while current:
-        if current.type == container_type:
+        if container_type is not None and current.type in (
+            (container_type,) if isinstance(container_type, str) else container_type
+        ):
             # Look for the naming child (usually 'identifier' or 'property_identifier')
             for child in current.children:
                 if "identifier" in child.type:
