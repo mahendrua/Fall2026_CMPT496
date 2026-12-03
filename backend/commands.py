@@ -787,7 +787,6 @@ class Commands:
         self,
         codebase: str,
         selected_rules: list,
-        rag_pipeline: str,
         validated_rules_path: str = None,
         individualStep = True,
         rag_pipeline: str = "simple"
@@ -981,7 +980,6 @@ class Commands:
         self,
         codebase: str,
         selected_rules: list,
-        rag_pipeline: str,
         validated_rules_path: str = None,
         individualStep=True,
         rag_pipeline: str = "simple"

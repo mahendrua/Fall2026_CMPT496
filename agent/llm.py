@@ -550,7 +550,7 @@ def build_chat_model(
     # Always, including the key check: nothing reaches a provider unredacted.
     model_class = redacting(model_class)
 
-    return model_class(model=config.model, api_key=config.api_key, **kwargs)
+    return model_class(model=config.model, **kwargs)
 
 
 def make_llm(max_output_tokens=None):

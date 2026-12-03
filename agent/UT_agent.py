@@ -8,7 +8,7 @@ import logging
 logger = logging.getLogger(__name__)
 from agent.states.UT_agent_state import UTGraphState
 from agent.structured_output.UT_output import (
-    ValidatedRule, UnitTest, CorrectorOutput, WebQueries, AdaptorOutput, MultiRetrievalOutput
+    ValidatedRule, UnitTest, CorrectorOutput, WebQueries, MultiRetrievalOutput
 )
 from langgraph.graph import StateGraph, START, END
 from langchain_community.tools import DuckDuckGoSearchResults
@@ -261,11 +261,7 @@ class UTAgent:
 
         # Set nodes
         builder.add_node("adaptor", self.adaptor_node)
-        builder.add_node("adaptor", self.adaptor_node)
         builder.add_node("retriever", self.retriever_node)
-        builder.add_node("multi_step_retriever", self.multi_step_retriever_node)
-        builder.add_node("corrector", self.corrective_node)
-        builder.add_node("web_searcher", self.web_searcher_node)
         builder.add_node("multi_step_retriever", self.multi_step_retriever_node)
         builder.add_node("corrector", self.corrective_node)
         builder.add_node("web_searcher", self.web_searcher_node)
@@ -640,7 +636,6 @@ class UTAgent:
         rule_contexts = state.get("rule_contexts", {})
         structured_llm = structured(self.llm, UnitTest)
         target_language = state["target_language"]
-        structured_llm = self.llm.with_structured_output(UnitTest)
 
         async def run_batch():
             sem = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -657,7 +652,7 @@ class UTAgent:
                         structured_llm,
                         rule,
                         ctx["code_context"],
-                        ctx["summary_context"], ctx.get("web_context"),
+                        ctx["summary_context"],
                         target_language,
                         test_mode,
                         state.get("codebase_path"),
@@ -1234,7 +1229,6 @@ async def _generate_single_test(
     rule: ValidatedRule,
     code_context: list[str],
     summary_context: list[str],
-    web_context: list[str],
     target_language: str,
     test_mode: str = "function",
     codebase_path: str | None = None,
