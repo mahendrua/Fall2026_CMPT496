@@ -36,6 +36,7 @@ from agent.request_redaction import redact_model_input, redact_prompts
 from backend.progress_logging import progress
 from backend.token_usage import REDACTION_METADATA_KEY, record_wait, status_code
 
+from langchain_core.output_parsers.openai_tools import PydanticToolsParser
 from langchain_core.runnables import RunnableLambda
 
 # Kept so older imports keep working, and used as the model for a legacy
@@ -492,6 +493,8 @@ def build_chat_model(
     elif provider in ("openai", "openrouter"):
         from langchain_openai import ChatOpenAI as model_class
         kwargs = dict(max_retries=0)
+        if provider == "openai":
+            kwargs["use_responses_api"] = True
         if provider == "openrouter":
             kwargs["base_url"] = OPENROUTER_URL
         if limit:
@@ -562,13 +565,31 @@ def make_llm(max_output_tokens=None):
     """
     return build_chat_model(get_active_config(), max_output_tokens)
 
+def _anthropic_structured(llm, schema):
+    instruction = (
+        "user",
+        f"Return your answer by calling the {schema.__name__} tool exactly once. "
+        "Do not reply with plain text.",
+    )
+
+    def add_instruction(messages):
+        if isinstance(messages, str):
+            messages = [("user", messages)]
+        return [*messages, instruction]
+
+    return (
+        RunnableLambda(add_instruction)
+        | llm.bind_tools([schema], tool_choice="auto")
+        | PydanticToolsParser(tools=[schema], first_tool_only=True)
+    )
+
 def structured(llm, schema):
     provider = get_active_config().provider
 
     if provider in ("openai", "openrouter", "xai"):
         chain = llm.with_structured_output(schema, method="function_calling")
     elif provider == "anthropic":
-        chain = llm.with_structured_output(schema, method="json_schema")
+        chain = _anthropic_structured(llm, schema)
     else:
         chain = llm.with_structured_output(schema)
 

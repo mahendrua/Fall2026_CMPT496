@@ -5,7 +5,7 @@
 function and class summaries
 """
 
-from typing import Optional, Literal, Any
+from typing import Optional, Literal
 from pydantic import BaseModel, Field, ConfigDict
 
 Visibility = str
@@ -33,10 +33,13 @@ class ParameterSummary(BaseModel):
     name: str = Field(..., description="Parameter name.")
     type: Optional[str] = Field(None, description="Parameter type if known.")
     direction: ParamDirection = Field(..., description="Whether the parameter is input only (in), output only (out), or both read and modified (inout).")
-    default: Any = Field(
-        None,
-        description="The parameter's declared default value, if any.",
-    )
+    default: Optional[str] = Field(
+    None,
+    description=(
+        "The parameter's declared default value, written as it appears in the source "
+        "(for example '0', 'None', or '\"utf-8\"'). Null if there is no default."
+    ),
+)
 
 class MethodSummary(BaseModel):
     """
